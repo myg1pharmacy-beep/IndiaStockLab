@@ -95,11 +95,14 @@ def build_dataset(symbols: tuple, industries: tuple, suffix: str, bench: str, di
 
 # ----------------------------- SIDEBAR ------------------------------
 st.sidebar.title("📈 Market Lab")
-market = st.sidebar.radio("Market", list(MARKETS))
+if "page" not in st.session_state:
+    st.session_state["page"] = "Overview"
+market = st.sidebar.radio("Market", list(MARKETS), key="market",
+                          on_change=lambda: st.session_state.update(page="Overview"))
 mk = MARKETS[market]
 cur, unit = mk["cur"], mk["unit"]
-page = st.sidebar.radio("Page", ["Market Direction", "RS Leaders", "Base Patterns",
-                                 "Industry Groups", "Stock Checkup"])
+page = st.sidebar.radio("Page", ["Overview", "Market Direction", "RS Leaders", "Base Patterns",
+                                 "Industry Groups", "Stock Checkup"], key="page")
 st.sidebar.markdown("---")
 universe_name = (st.sidebar.selectbox("Universe to scan", mk["universes"])
                  if len(mk["universes"]) > 1 else mk["universes"][0])
@@ -192,7 +195,87 @@ def candle_chart(df, title, rs_line=None, dist_dates=None):
     return fig
 
 
-if page == "Market Direction":
+STATUS_ICON = {"CONFIRMED UPTREND": "🟢", "UNDER PRESSURE": "🟠"}
+STATUS_COLOR = {"CONFIRMED UPTREND": "#16a34a", "UNDER PRESSURE": "#f59e0b"}
+
+
+def index_summary(name, ticker):
+    idx, vol, reg = index_regime(ticker)
+    c = idx["Close"]
+
+    def chg(n):
+        return (c.iloc[-1] / c.iloc[-1 - n] - 1) * 100 if len(c) > n else np.nan
+    return dict(name=name, ticker=ticker, idx=idx, reg=reg, close=float(c.iloc[-1]),
+                d1=chg(1), m1=chg(21), m3=chg(63),
+                off_high=(1 - c.iloc[-1] / c.tail(252).max()) * 100,
+                ftd=E.follow_through(idx), no_vol=vol is None)
+
+
+def sparkline(idx, colour):
+    d = idx.tail(150)
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=d.index, y=d["Close"], line=dict(color=colour, width=2), showlegend=False))
+    fig.add_trace(go.Scatter(x=d.index, y=idx["Close"].rolling(50).mean().tail(150),
+                             line=dict(color="#9ca3af", width=1, dash="dot"), showlegend=False))
+    fig.update_layout(height=140, margin=dict(l=0, r=0, t=0, b=0),
+                      xaxis=dict(visible=False), yaxis=dict(visible=False))
+    return fig
+
+
+if page == "Overview":
+    st.header(f"Market Overview: {market}")
+    sums = []
+    for nm, tk in mk["indices"].items():
+        try:
+            sums.append(index_summary(nm, tk))
+        except Exception as e:
+            st.warning(f"Could not load {nm} ({tk}): {e}")
+    if sums:
+        up_n = sum(x["reg"]["label"] == "CONFIRMED UPTREND" for x in sums)
+        down_n = sum(x["reg"]["label"].startswith("DOWNTREND") for x in sums)
+        st.markdown(f"**{up_n} of {len(sums)} indices in confirmed uptrend, {down_n} in downtrend.** "
+                    f"Trading risk cap follows {mk['bench_name']}: **{risk_cap}%**.")
+        cols = st.columns(len(sums))
+        for col, x in zip(cols, sums):
+            reg = x["reg"]
+            with col:
+                st.markdown(f"#### {STATUS_ICON.get(reg['label'], '🔴')} {x['name']}")
+                st.metric("Close", f"{x['close']:,.0f}", f"{x['d1']:+.2f}% today")
+                st.plotly_chart(sparkline(x["idx"], STATUS_COLOR.get(reg["label"], "#dc2626")),
+                                width="stretch", key=f"spark_{market}_{x['ticker']}")
+                st.caption(f"**{reg['label']}**")
+                st.caption(f"50 SMA {reg['sma50']:,.0f} ({'above' if reg['above50'] else 'below'}) | "
+                           f"200 SMA {reg['sma200']:,.0f} ({'above' if reg['above200'] else 'below'})")
+                dd = reg["dist_count"]
+                st.caption(f"Distribution days (25): {dd if dd is not None else 'n/a'}")
+                st.caption(f"Follow-through: {x['ftd']}")
+        tbl = pd.DataFrame([{
+            "Index": x["name"], "Status": f"{STATUS_ICON.get(x['reg']['label'], '🔴')} {x['reg']['label']}",
+            "Close": round(x["close"], 1), "1D %": round(x["d1"], 2), "1M %": round(x["m1"], 1),
+            "3M %": round(x["m3"], 1), "Off 52-wk high %": round(x["off_high"], 1),
+            "vs 50 SMA": "Above" if x["reg"]["above50"] else "Below",
+            "vs 200 SMA": "Above" if x["reg"]["above200"] else "Below",
+            "Dist. days (25)": x["reg"]["dist_count"] if x["reg"]["dist_count"] is not None else "n/a",
+            "Risk cap %": x["reg"]["risk_pct"], "Follow-through": x["ftd"]} for x in sums])
+        st.subheader("All indices at a glance")
+        st.dataframe(tbl, width="stretch", hide_index=True)
+        if any(x["no_vol"] for x in sums):
+            st.caption("Some indices have no usable volume on Yahoo, so distribution days show n/a for them.")
+        st.caption("Distribution days use index volume, or a tracking ETF (e.g. SPY, QQQ, DIA, NIFTYBEES) when Yahoo "
+                   "has none. Open 'Market Direction' for full charts and the follow-through detail.")
+
+        st.subheader(f"Breadth ({universe_name} scan)")
+        m = st.session_state.get(MKEY)
+        if m is None and st.button("Load breadth data (scans the universe)", key="ov_breadth"):
+            m = get_metrics()
+        if m is not None:
+            b1, b2, b3, b4 = st.columns(4)
+            b1.metric("Above 50 DMA", f"{m['above50'].mean()*100:.0f}%")
+            b2.metric("Above 200 DMA", f"{m['above200'].mean()*100:.0f}%")
+            b3.metric("52-wk highs", int(m["new_high"].sum()))
+            b4.metric("52-wk lows", int(m["new_low"].sum()))
+
+elif page == "Market Direction":
     st.header(f"Market Direction: {market}")
     name = st.selectbox("Index", list(mk["indices"]))
     ticker = mk["indices"][name]
@@ -203,15 +286,17 @@ if page == "Market Direction":
         st.stop()
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Close", f"{reg['close']:,.0f}")
-    c2.metric("vs 50 SMA", "Above" if reg["above50"] else "Below", f"{reg['sma50']:,.0f}", delta_color="off")
-    c3.metric("vs 200 SMA", "Above" if reg["above200"] else "Below", f"{reg['sma200']:,.0f}", delta_color="off")
+    c2.metric("vs 50 SMA", "Above" if reg["above50"] else "Below")
+    c2.caption(f"50 SMA: {reg['sma50']:,.0f}")
+    c3.metric("vs 200 SMA", "Above" if reg["above200"] else "Below")
+    c3.caption(f"200 SMA: {reg['sma200']:,.0f}")
     c4.metric("Distribution days (25)", reg["dist_count"] if reg["dist_count"] is not None else "n/a")
     st.info(f"**Status:** {reg['label']}  |  **Follow-through:** {E.follow_through(idx)}")
     if vol is None:
         st.warning("No usable volume for this index on Yahoo, so distribution days can't be counted.")
     elif vol is not idx:
         st.caption(f"Index volume unavailable on Yahoo; distribution days use {VOL_PROXY[ticker]} as a proxy.")
-    st.plotly_chart(candle_chart(idx.tail(250), name, dist_dates=reg["dist_dates"]), use_container_width=True)
+    st.plotly_chart(candle_chart(idx.tail(250), name, dist_dates=reg["dist_dates"]), width="stretch")
 
     st.subheader(f"Breadth ({universe_name} scan)")
     m = st.session_state.get(MKEY)
@@ -246,7 +331,7 @@ elif page == "RS Leaders":
                    f"across the scanned universe, benchmarked on {mk['bench_name']} for the RS line. "
                    "Acc/Dist grade = percentile of 13-week up vs down volume. "
                    f"'turnover' is 50-day average traded value in {cur} {unit}.")
-        st.dataframe(d, use_container_width=True, hide_index=True)
+        st.dataframe(d, width="stretch", hide_index=True)
         st.download_button("Download CSV", d.to_csv(index=False), "rs_leaders.csv")
 
 elif page == "Base Patterns":
@@ -275,7 +360,7 @@ elif page == "Base Patterns":
             st.caption(f"Position sizes use risk {use_risk}% of {cur}{capital:,} "
                        f"(sidebar risk, capped by market regime), stop = contraction low capped at {max_stop}%. "
                        "Rule-based detection gives false positives. Eyeball every chart in Stock Checkup.")
-            st.dataframe(d, use_container_width=True, hide_index=True)
+            st.dataframe(d, width="stretch", hide_index=True)
             st.download_button("Download CSV", d.to_csv(index=False), "patterns.csv")
 
 elif page == "Industry Groups":
@@ -298,12 +383,12 @@ elif page == "Industry Groups":
                                    orientation="h"))
             fig.update_layout(height=700, title="Top groups by median member RS rating",
                               margin=dict(l=10, r=10, t=50, b=10))
-            st.plotly_chart(fig, use_container_width=True)
-            st.dataframe(g, use_container_width=True, hide_index=True)
+            st.plotly_chart(fig, width="stretch")
+            st.dataframe(g, width="stretch", hide_index=True)
             pick = st.selectbox("Show members of", g["industry"])
             st.dataframe(m[m["industry"] == pick].sort_values("rs_rating", ascending=False)
                          [["symbol", "close", "rs_rating", "acc_dist", "ret_3m", "off_high", "pattern"]],
-                         use_container_width=True, hide_index=True)
+                         width="stretch", hide_index=True)
 
 else:
     st.header(f"Stock Checkup: {market}")
@@ -340,7 +425,7 @@ else:
                      f"Patterns: {row['patterns'] or 'none detected'}"]
             st.write("  |  ".join(flags))
             rs_line = (df["Close"] / bench_close.reindex(df.index).ffill()).dropna().tail(250)
-            st.plotly_chart(candle_chart(df.tail(250), sym, rs_line=rs_line), use_container_width=True)
+            st.plotly_chart(candle_chart(df.tail(250), sym, rs_line=rs_line), width="stretch")
 
             st.subheader("Position size")
             pivot = row["pivot"] if not np.isnan(row["pivot"]) else df["High"].iloc[-31:-1].max()
