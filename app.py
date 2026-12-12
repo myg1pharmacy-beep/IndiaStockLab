@@ -9,6 +9,7 @@ from plotly.subplots import make_subplots
 
 import engine as E
 import screener as S
+import fundamentals as F
 
 st.set_page_config(page_title="NSE & US Market Lab", page_icon="📈", layout="wide")
 
@@ -20,13 +21,13 @@ NDX_URL = "https://en.wikipedia.org/wiki/Nasdaq-100"
 MARKETS = {
     "India (NSE)": dict(
         bench="^NSEI", bench_name="Nifty 50", suffix=".NS", cur="₹", unit="Cr", div=1e7,
-        min_to=5.0, capital=1_000_000, cap_step=50_000, cap_min=10_000,
+        min_to=5.0, min_mcap=200.0, mcap_div=1e7, mcap_unit="Cr", capital=1_000_000, cap_step=50_000, cap_min=10_000,
         indices={"Nifty 50": "^NSEI", "Nifty Bank": "^NSEBANK", "Nifty 500": "^CRSLDX"},
         universes=["Nifty 500"], default_symbol="RELIANCE",
         default_watch="ASKAUTOLTD, AMIC, TEAMTECH, DPEL"),
     "US (NYSE / Nasdaq)": dict(
         bench="^GSPC", bench_name="S&P 500", suffix="", cur="$", unit="M", div=1e6,
-        min_to=20.0, capital=100_000, cap_step=5_000, cap_min=1_000,
+        min_to=20.0, min_mcap=500.0, mcap_div=1e6, mcap_unit="M", capital=100_000, cap_step=5_000, cap_min=1_000,
         indices={"S&P 500": "^GSPC", "Nasdaq Composite": "^IXIC", "Dow Jones": "^DJI",
                  "NYSE Composite": "^NYA"},
         universes=["S&P 500", "Nasdaq-100", "S&P 500 + Nasdaq-100"], default_symbol="AAPL", default_watch="AAPL, NVDA, MSFT"),
@@ -41,6 +42,11 @@ VOL_PROXY = {"^NSEI": "NIFTYBEES.NS", "^NSEBANK": "BANKBEES.NS",
 def get_history(ticker, period="2y"):
     df = E.flatten(yf.download(ticker, period=period, auto_adjust=True, progress=False))
     return df.dropna(subset=["Close"])
+
+
+@st.cache_data(ttl=12 * 3600, show_spinner=False)
+def fund_cached(ticker):
+    return F.get_fundamentals(ticker)
 
 
 @st.cache_data(ttl=7 * 86400, show_spinner=False)
@@ -117,7 +123,7 @@ market = st.sidebar.radio("Market", list(MARKETS), key="market",
 mk = MARKETS[market]
 cur, unit = mk["cur"], mk["unit"]
 page = st.sidebar.radio("Page", ["Overview", "Market Direction", "RS Leaders", "Base Patterns",
-                                 "Industry Groups", "Playbook", "Stock Checkup"], key="page")
+                                 "Industry Groups", "CANSLIM Screen", "Playbook", "Stock Checkup"], key="page")
 st.sidebar.markdown("---")
 universe_name = (st.sidebar.selectbox("Universe to scan", mk["universes"])
                  if len(mk["universes"]) > 1 else mk["universes"][0])
@@ -405,6 +411,62 @@ elif page == "Industry Groups":
                          [["symbol", "close", "rs_rating", "acc_dist", "ret_3m", "off_high", "pattern"]],
                          width="stretch", hide_index=True)
 
+elif page == "CANSLIM Screen":
+    st.header(f"CANSLIM Screen: {market}")
+    st.caption("Your Screener.in query, built in. Price and volume tests run on the scanned universe; fundamentals come "
+               "from Yahoo Finance quarterly statements (no Screener.in run needed). FII/DII holding change is not "
+               "available from Yahoo, so check it by hand for the finalists.")
+    m = get_metrics()
+    if m is not None:
+        c1, c2, c3 = st.columns(3)
+        min_mcap = c1.number_input(f"Min market cap ({cur} {mk['mcap_unit']})", 0.0, 1e7, mk["min_mcap"], key=f"cs_mc_{market}")
+        vol_x = c2.number_input("Volume vs 1-month average (x)", 1.0, 5.0, 1.5, 0.1)
+        max_check = c3.slider("Max stocks to check fundamentals for", 10, 100, 40,
+                              help="Yahoo is queried one stock at a time, so keep it modest.")
+        cand = m[m["uptrend"] & (m["rvol21"] >= vol_x)].sort_values("rs_rating", ascending=False)
+        st.write(f"**Step 1 - price and volume:** {len(cand)} of {len(m)} stocks have price > 50-DMA > 200-DMA and volume "
+                 f">= {vol_x}x the 1-month average. Fundamentals will be checked for the top {min(max_check, len(cand))} by RS rating.")
+        rkey = f"cs::{MKEY}"
+        if st.button("Step 2 - run the fundamentals check", disabled=cand.empty):
+            rows, bar = [], st.progress(0.0, text="Fetching quarterly results...")
+            todo = cand.head(max_check)
+            for i, (_, r) in enumerate(todo.iterrows()):
+                ev = F.evaluate(fund_cached(r["symbol"] + mk["suffix"]), min_mcap, mk["mcap_div"])
+                t = ev["tests"]
+                tick = lambda v: "✅" if v else ("❌" if v is False else "—")
+                rows.append({"Symbol": r["symbol"], "Industry": r["industry"], "Close": r["close"],
+                             "RS rating": r["rs_rating"], "Vol x 1M avg": r["rvol21"],
+                             "EPS YoY %": None if ev["eps_pct"] is None else round(ev["eps_pct"], 1),
+                             "Sales YoY %": None if ev["sales_pct"] is None else round(ev["sales_pct"], 1),
+                             "Profit up QoQ": tick(t["profit_qoq"]),
+                             "ROE %": None if ev["roe"] is None else round(ev["roe"], 1),
+                             f"Mcap ({mk['mcap_unit']})": None if ev["mcap_u"] is None else round(ev["mcap_u"]),
+                             "EPS>+25%": tick(t["eps"]), "Sales>+20%": tick(t["sales"]),
+                             "ROE>17": tick(t["roe"]), "Mcap ok": tick(t["mcap"]),
+                             "Result": ev["result"], "Note": ev["note"]})
+                bar.progress((i + 1) / len(todo), text=f"Checked {i + 1} of {len(todo)}")
+            bar.empty()
+            st.session_state[rkey] = pd.DataFrame(rows)
+        res = st.session_state.get(rkey)
+        if res is not None and len(res):
+            order = res["Result"].map(lambda x: 0 if x == "PASS" else (1 if x.startswith("PARTIAL") else (3 if x == "FAIL" else 2)))
+            res = res.assign(_o=order).sort_values(["_o", "RS rating"], ascending=[True, False]).drop(columns="_o")
+            passed = res[res["Result"] == "PASS"]["Symbol"].tolist()
+            partial = res[res["Result"].str.startswith("PARTIAL")]["Symbol"].tolist()
+            st.success(f"{len(passed)} pass every fundamental test: " + (", ".join(passed) or "none") +
+                       f". {len(partial)} are partial (Yahoo data missing, check them on Screener.in).")
+            st.dataframe(res, width="stretch", hide_index=True)
+            st.download_button("Download CSV", res.to_csv(index=False), "canslim_screen.csv")
+            send = passed + partial
+            if send:
+                st.button("Analyze passes and partials in the Playbook", key="cs_send",
+                          on_click=lambda: st.session_state.update(
+                              {f"pbs_{market}": ", ".join(send), "page": "Playbook"}))
+            st.caption("Tests: EPS > prior-year quarter x1.25, sales > x1.20, net profit above the previous quarter, "
+                       "ROE > 17, market cap above your minimum. Yahoo's Indian quarterly data is often partial, so "
+                       "a missing value shows as a dash and is never counted as a pass. 'EPS proxied by net profit' "
+                       "means Yahoo had no EPS line.")
+
 elif page == "Playbook":
     st.header(f"Multi-Catalyst Playbook: {market}")
     st.caption("Regime and liquidity gate, trend floor, volume triggers, 3-tranche entries and the 4-layer exit system. "
@@ -421,7 +483,7 @@ Volume > Volume 1month average * 1.5 AND
 Market Capitalization > 200"""
     canslim = set()
     if market.startswith("India"):
-        with st.expander("CANSLIM filter from Screener.in (fundamentals)", expanded=False):
+        with st.expander("Optional: import your Screener.in list (more accurate fundamentals)", expanded=False):
             st.markdown("1. On screener.in open **Screens → Create a new screen**, paste this query and run it.")
             st.code(SCREENER_QUERY, language="text")
             st.markdown("2. Click **Export** on the results, then upload the file here (or paste the NSE symbols). "
@@ -471,13 +533,23 @@ Market Capitalization > 200"""
     if not syms:
         st.info("Enter at least one symbol.")
         st.stop()
-    tbl0 = pd.DataFrame({"Symbol": syms, "Catalyst": ["CANSLIM" if x in canslim else "None" for x in syms], "SME": False,
+    auto_f = st.checkbox("Check CANSLIM fundamentals automatically (Yahoo Finance data)", True, key=f"pbauto_{market}")
+    fres = {}
+    if auto_f:
+        with st.spinner("Fetching quarterly fundamentals..."):
+            for x in syms[:30]:
+                fres[x] = F.evaluate(fund_cached(x + mk["suffix"]), mk["min_mcap"], mk["mcap_div"])
+        if len(syms) > 30:
+            st.caption("Fundamentals were fetched for the first 30 symbols only.")
+    tbl0 = pd.DataFrame({"Symbol": syms, "Catalyst": ["CANSLIM" if (x in canslim or fres.get(x, {}).get("result") == "PASS") else "None" for x in syms],
+                         "FII/DII up": [x in canslim for x in syms], "SME": False,
                          "Entry price": np.nan, "Entry date": pd.to_datetime(pd.Series([pd.NaT] * len(syms)))})
     ed = st.data_editor(
-        tbl0, hide_index=True, disabled=["Symbol"], key=f"pbed_{market}_{'|'.join(syms)}_{len(canslim)}",
+        tbl0, hide_index=True, disabled=["Symbol"], key=f"pbed_{market}_{'|'.join(syms)}_{len(canslim)}_{sum(v['result'] == 'PASS' for v in fres.values())}",
         column_config={
             "Catalyst": st.column_config.SelectboxColumn(
                 options=["None", "CANSLIM", "PEAD", "Demerger / spin-off", "Bulk / block deal"]),
+            "FII/DII up": st.column_config.CheckboxColumn(help="Tick if FII or DII holding rose last quarter (check on Screener.in or NSE)"),
             "SME": st.column_config.CheckboxColumn(help="NSE SME / low-trade-count stock: capped at 5%"),
             "Entry price": st.column_config.NumberColumn(format="%.2f", min_value=0.0,
                                                           help="Fill in if you already hold it"),
@@ -538,19 +610,32 @@ Market Capitalization > 200"""
 
             def mark(ok):
                 return "✅" if ok else ("—" if ok is None else "❌")
+
+            def pct(v):
+                return "n/a" if v is None else f"{v:+.0f}%"
+            ev = fres.get(sym)
+            if in_l:
+                c_txt = "✅ passes your Screener.in query"
+                a_txt = "✅ ROE > 17 (query); 3-year CAGR needs the extra query line"
+            elif ev:
+                tt = ev["tests"]
+                c_txt = (f"{mark(tt['eps'])} EPS {pct(ev['eps_pct'])} | {mark(tt['sales'])} sales {pct(ev['sales_pct'])} | "
+                         f"{mark(tt['profit_qoq'])} profit up QoQ" + (f"  ({ev['note']})" if ev["note"] else ""))
+                a_txt = (f"{mark(tt['roe'])} ROE {'n/a' if ev['roe'] is None else format(ev['roe'], '.1f') + '%'}; "
+                         f"3-year profit CAGR: check manually")
+            else:
+                c_txt = a_txt = "— turn on the automatic fundamentals check, or import a Screener.in list"
             cl = pd.DataFrame([
-                ["C", "Quarterly EPS >= +25% YoY, sales >= +20% YoY, profit up QoQ",
-                 (mark(True) + " passes your Screener.in query") if in_l else
-                 ("❌ not in your Screener.in list" if canslim else "— load your Screener.in list" if fund else "— check manually")],
-                ["A", "ROE > 17%, 3-year profit CAGR > 20%",
-                 (mark(True) + " ROE (query); CAGR needs the extra query line") if in_l else "— not confirmed"],
+                ["C", "Quarterly EPS >= +25% YoY, sales >= +20% YoY, profit up QoQ", c_txt],
+                ["A", "ROE > 17%, 3-year profit CAGR > 20%", a_txt],
                 ["N", "Within 15% of the 52-week high and above the 50-DMA",
                  mark(scan["near_high"] and scan["trend_ok"])],
                 ["S", "Volume dry-up base, then a volume expansion",
                  f"{mark(scan['tight'])} dry-up base; today RVOL {tr['rvol']:.1f}x"],
                 ["L", "Market leader: RS rating >= 80", f"{mark(rs_ok)} {rs_txt}"],
                 ["I", "FII/DII holding rising, Acc/Dist grade A or B",
-                 f"{mark(True) if in_l else '—'} holding change (Screener query); {mark(ad_ok)} {ad_txt}"],
+                 f"{mark(True) if (in_l or r['FII/DII up']) else '—'} FII/DII holding rising "
+                 f"({'ticked' if r['FII/DII up'] else 'tick it in the table once checked'}); {mark(ad_ok)} {ad_txt}"],
                 ["M", "Market direction supports buying",
                  f"{mark(risk_cap > 0)} {bench_reg['label']} (risk cap {risk_cap}%)"]],
                 columns=["", "Test", "Status"])

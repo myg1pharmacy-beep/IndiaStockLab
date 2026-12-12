@@ -177,6 +177,7 @@ def analyze(sym, df, nifty_close, turnover_div=1e7):
         new_low=bool(c.iloc[-1] <= c252.min() * 1.005),
         turnover=round((prior["Close"] * prior["Volume"]).tail(50).mean() / turnover_div, 1),
         rvol=round(float(today["Volume"] / avg50), 2) if avg50 else np.nan,
+        rvol21=round(float(today["Volume"] / prior["Volume"].tail(21).mean()), 2),
         clv=round(float(clv), 2),
         dry_days=int((win["Volume"] < 0.6 * avg50).sum()),
         ad_ratio=round(float(up_v / dn_v), 2) if dn_v else 9.99,
