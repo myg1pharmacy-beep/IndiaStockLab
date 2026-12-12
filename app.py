@@ -21,13 +21,14 @@ MARKETS = {
         bench="^NSEI", bench_name="Nifty 50", suffix=".NS", cur="₹", unit="Cr", div=1e7,
         min_to=5.0, capital=1_000_000, cap_step=50_000, cap_min=10_000,
         indices={"Nifty 50": "^NSEI", "Nifty Bank": "^NSEBANK", "Nifty 500": "^CRSLDX"},
-        universes=["Nifty 500"], default_symbol="RELIANCE"),
+        universes=["Nifty 500"], default_symbol="RELIANCE",
+        default_watch="ASKAUTOLTD, AMIC, TEAMTECH, DPEL"),
     "US (NYSE / Nasdaq)": dict(
         bench="^GSPC", bench_name="S&P 500", suffix="", cur="$", unit="M", div=1e6,
         min_to=20.0, capital=100_000, cap_step=5_000, cap_min=1_000,
         indices={"S&P 500": "^GSPC", "Nasdaq Composite": "^IXIC", "Dow Jones": "^DJI",
                  "NYSE Composite": "^NYA"},
-        universes=["S&P 500", "Nasdaq-100", "S&P 500 + Nasdaq-100"], default_symbol="AAPL"),
+        universes=["S&P 500", "Nasdaq-100", "S&P 500 + Nasdaq-100"], default_symbol="AAPL", default_watch="AAPL, NVDA, MSFT"),
 }
 # Yahoo often has no (or unreliable) index volume; fall back to a tracking ETF
 VOL_PROXY = {"^NSEI": "NIFTYBEES.NS", "^NSEBANK": "BANKBEES.NS",
@@ -102,7 +103,7 @@ market = st.sidebar.radio("Market", list(MARKETS), key="market",
 mk = MARKETS[market]
 cur, unit = mk["cur"], mk["unit"]
 page = st.sidebar.radio("Page", ["Overview", "Market Direction", "RS Leaders", "Base Patterns",
-                                 "Industry Groups", "Stock Checkup"], key="page")
+                                 "Industry Groups", "Playbook", "Stock Checkup"], key="page")
 st.sidebar.markdown("---")
 universe_name = (st.sidebar.selectbox("Universe to scan", mk["universes"])
                  if len(mk["universes"]) > 1 else mk["universes"][0])
@@ -389,6 +390,128 @@ elif page == "Industry Groups":
             st.dataframe(m[m["industry"] == pick].sort_values("rs_rating", ascending=False)
                          [["symbol", "close", "rs_rating", "acc_dist", "ret_3m", "off_high", "pattern"]],
                          width="stretch", hide_index=True)
+
+elif page == "Playbook":
+    st.header(f"Multi-Catalyst Playbook: {market}")
+    st.caption("Regime and liquidity gate, trend floor, volume triggers, 3-tranche entries and the 4-layer exit system. "
+               "Fundamental catalysts (CANSLIM, PEAD, demerger, bulk/block deals) can't be fetched, so tick them yourself "
+               "in the table. Sizes use your sidebar capital as the active-sleeve capital.")
+    txt = st.text_input("Stocks to analyze (comma or space separated)", mk["default_watch"], key=f"pbs_{market}")
+    syms = []
+    for t in txt.replace(",", " ").split():
+        t = t.strip().upper()
+        t = t.replace(mk["suffix"], "") if mk["suffix"] else t.replace(".", "-")
+        if t and t not in syms:
+            syms.append(t)
+    o1, o2, o3 = st.columns(3)
+    horizon = o1.radio("Trade horizon", ["Swing / PEAD (1-6 months)", "Compounder / demerger (6-18+ months)"])
+    pos_cap = o2.slider("Max position size (% of capital)", 5, 25, 20)
+    min_to_pb = o3.number_input(f"Min traded value ({cur} {unit})", 0.0, 5000.0, mk["min_to"], key=f"pbmin_{market}")
+    if not syms:
+        st.info("Enter at least one symbol.")
+        st.stop()
+    tbl0 = pd.DataFrame({"Symbol": syms, "Catalyst": "None", "SME": False,
+                         "Entry price": np.nan, "Entry date": pd.to_datetime(pd.Series([pd.NaT] * len(syms)))})
+    ed = st.data_editor(
+        tbl0, hide_index=True, disabled=["Symbol"], key=f"pbed_{market}_{'|'.join(syms)}",
+        column_config={
+            "Catalyst": st.column_config.SelectboxColumn(
+                options=["None", "CANSLIM", "PEAD", "Demerger / spin-off", "Bulk / block deal"]),
+            "SME": st.column_config.CheckboxColumn(help="NSE SME / low-trade-count stock: capped at 5%"),
+            "Entry price": st.column_config.NumberColumn(format="%.2f", min_value=0.0,
+                                                          help="Fill in if you already hold it"),
+            "Entry date": st.column_config.DateColumn(help="Fill in if you already hold it")})
+    st.caption(f"Market regime cap: {risk_cap}% (risk used {use_risk}%). Fill 'Entry price' and 'Entry date' for stocks "
+               "you already own to see which exit rules have fired.")
+
+    results, summary = [], []
+    for _, r in ed.iterrows():
+        sym = r["Symbol"]
+        try:
+            df = get_history(sym + mk["suffix"])
+            if len(df) < 130:
+                raise ValueError("needs 130+ sessions of history")
+            scan = E.playbook_scan(df, mk["div"])
+        except Exception as e:
+            summary.append({"Symbol": sym, "Status": f"No data ({e})"})
+            continue
+        sme = bool(r["SME"])
+        cat = r["Catalyst"] or "None"
+        status, notes = E.playbook_verdict(scan, min_to_pb, sme, cat, risk_cap)
+        plan = E.playbook_plan(df, scan, capital, use_risk, max_stop, pos_cap, sme, horizon)
+        results.append((sym, df, scan, status, notes, plan, r))
+        summary.append({"Symbol": sym, "Status": status, "Close": round(scan["close"], 2),
+                        "Pivot": round(scan["pivot"], 2), "Vs pivot %": round(scan["ext_pct"], 1),
+                        "Avg entry": plan["avg_entry"], "Stop": plan["stop"], "Stop %": plan["stop_pct"],
+                        "Shares": plan["shares"], "Position %": plan["value_pct"], "Catalyst": cat})
+    if summary:
+        st.subheader("Summary")
+        st.dataframe(pd.DataFrame(summary), width="stretch", hide_index=True)
+
+    for sym, df, scan, status, notes, plan, r in results:
+        icon = "🟢" if status.startswith("ENTRY") else ("🟠" if status.startswith(("SETUP", "TECHNICAL", "WATCH", "EXTENDED")) else "🔴")
+        with st.expander(f"{icon} {sym}: {status}", expanded=len(results) == 1):
+            tr, ls = scan["today"], scan["leader"]
+            st.markdown(
+                f"**Gates:** regime {'✅' if risk_cap > 0 else '❌ 0% risk'} | "
+                f"trend (close > 50-DMA) {'✅' if scan['trend_ok'] else '❌'} | "
+                f"50 > 200-DMA {'✅' if ls else ('—' if ls is None else '❌')} | "
+                f"liquidity {cur}{scan['turnover']:,.1f} {unit} {'✅' if scan['turnover'] >= min_to_pb else '❌'} | "
+                f"volume dry-up base {'✅' if scan['tight'] else '❌'} | "
+                f"within 15% of 52-wk high {'✅' if scan['near_high'] else '❌'} | catalyst {r['Catalyst']}")
+            for n_ in notes:
+                st.write("• " + n_)
+            st.write(f"Today: RVOL {tr['rvol']:.1f}x, CLV {tr['clv']:.2f}, "
+                     f"change {tr['ret']:+.1f}%, {scan['ext_pct']:+.1f}% vs pivot {cur}{scan['pivot']:,.2f}.")
+
+            st.markdown("**Entry plan (3 tranches)**")
+            tdf = pd.DataFrame(plan["tranches"], columns=["Tranche", "% of position", "Shares",
+                                                           f"Ref. price ({cur})", "Condition"])
+            st.dataframe(tdf, width="stretch", hide_index=True)
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Avg entry", f"{cur}{plan['avg_entry']:,.2f}")
+            m2.metric("Hard stop", f"{cur}{plan['stop']:,.2f}", f"-{plan['stop_pct']}%", delta_color="inverse")
+            m3.metric("Position", f"{plan['shares']} sh", f"{plan['value_pct']}% of capital (cap {plan['cap_pct']}%)",
+                      delta_color="off")
+            m4.metric("Risk if stopped", f"{cur}{plan['risk_rs']:,}", f"{use_risk}% max", delta_color="off")
+
+            st.markdown("**Exit rules (4 layers)**")
+            cl_now = tr["rvol"] >= 3.5 and tr["clv"] <= -0.5
+            exits = pd.DataFrame([
+                ["1. Hard stop / failed breakout",
+                 f"Exit at {cur}{plan['stop']:,.2f} (-{plan['stop_pct']}% or below the base low). Also exit if a "
+                 f"high-volume breakout closes back below the pivot {cur}{scan['pivot']:,.2f} within 3-5 sessions."],
+                ["2. Partial profit lock",
+                 f"At +20% ({cur}{plan['t20']:,.2f}) sell 1/3 and move the stop on the other 2/3 to breakeven "
+                 f"({cur}{plan['breakeven']:,.2f}). +25% is {cur}{plan['t25']:,.2f}. Exception: if +20% arrives within "
+                 "3 weeks of breakout, hold full size for 8 weeks."],
+                ["3. Trend trail",
+                 f"Exit on a close below the {plan['trail_primary_name']} ({cur}{plan['trail_primary']:,.2f}) on heavy "
+                 f"selling volume (>= {E.HEAVY_SELL}x average). Wider option: {plan['trail_wide_name']} "
+                 f"({cur}{plan['trail_wide']:,.2f})."],
+                ["4. Fundamental / climax",
+                 "Exit if quarterly profit falls below the previous quarter, or a bulk/block-deal thesis reverses "
+                 "(check manually). Climax: RVOL >= 3.5x with CLV <= -0.50. "
+                 f"Today: {'CLIMAX WARNING' if cl_now else 'not triggered'}."]],
+                columns=["Layer", "Rule and current level"])
+            st.dataframe(exits, width="stretch", hide_index=True)
+
+            ep, edt = r["Entry price"], r["Entry date"]
+            if pd.notna(ep) and pd.notna(edt) and ep > 0:
+                ex = E.exit_status(df, float(ep), edt, scan["pivot"], plan["stop"], horizon)
+                if ex:
+                    st.markdown(f"**Your position:** {ex['pnl']:+.1f}% after {ex['sessions']} sessions")
+                    (st.error if ex["action"].startswith("EXIT") else st.success)(ex["action"])
+                    for e_ in ex["events"]:
+                        st.caption(e_)
+
+            fig = candle_chart(df.tail(250), sym)
+            fig.add_trace(go.Scatter(x=df.tail(250).index, y=df["Close"].ewm(span=21, adjust=False).mean().tail(250),
+                                     name="21 EMA", line=dict(width=1, color="#ec4899")), row=1, col=1)
+            for y, lab, colr in ((scan["pivot"], "pivot", "#6b7280"), (plan["stop"], "stop", "#dc2626"),
+                                 (plan["t20"], "+20%", "#16a34a")):
+                fig.add_hline(y=y, line_dash="dot", line_color=colr, annotation_text=lab, row=1, col=1)
+            st.plotly_chart(fig, width="stretch", key=f"pbchart_{market}_{sym}")
 
 else:
     st.header(f"Stock Checkup: {market}")

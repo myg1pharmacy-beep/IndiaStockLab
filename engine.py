@@ -208,3 +208,174 @@ def size_plan(entry, stop_basis, capital, risk_pct, max_stop_pct=7.5):
     return dict(entry=round(entry, 2), stop=round(stop, 2), stop_pct=round(rps / entry * 100, 1),
                 qty=qty, risk_rs=round(qty * rps), t2=round(entry + 2 * rps, 2),
                 t3=round(entry + 3 * rps, 2))
+
+
+# ============================== PLAYBOOK ==============================
+HEAVY_SELL = 1.25     # "heavy selling" = down day on volume >= 1.25x the 50-day average
+
+
+def _clv(h, l, c):
+    span = h - l
+    return ((c - l) - (h - c)) / span if span > 0 else 0.0
+
+
+def trigger_at(df, i):
+    """Layer C trigger tests for the session at integer position i."""
+    hist = df.iloc[:i]
+    if len(hist) < 60:
+        return None
+    d = df.iloc[i]
+    avg50 = hist["Volume"].tail(50).mean()
+    pivot = hist["High"].tail(20).max()
+    clv = _clv(d["High"], d["Low"], d["Close"])
+    rvol = d["Volume"] / avg50 if avg50 else np.nan
+    ret = d["Close"] / hist["Close"].iloc[-1] - 1
+    dry = int((hist.tail(15)["Volume"] < 0.6 * avg50).sum())
+    return dict(date=df.index[i], close=float(d["Close"]), pivot=float(pivot), rvol=float(rvol),
+                clv=float(clv), ret=float(ret * 100), dry_days=dry, tight=dry >= 2,
+                mode1=bool(d["Close"] > pivot and rvol >= 1.5 and clv >= 0.45),
+                mode2=bool(rvol >= 2.0 and clv >= 0.55 and d["Close"] >= d["Open"]),
+                climax=bool(ret > 0.12 or clv <= 0))
+
+
+def playbook_scan(df, turnover_div=1e7):
+    n = len(df)
+    c = df["Close"]
+    sma50, sma200 = c.rolling(50).mean().iloc[-1], c.rolling(200).mean().iloc[-1]
+    today = trigger_at(df, n - 1)
+    recent = None
+    for k in range(5):                                  # most recent trigger in last 5 sessions
+        t = trigger_at(df, n - 1 - k)
+        if t and (t["mode1"] or t["mode2"]):
+            recent = dict(t, days_ago=k)
+            break
+    ref = recent or today
+    pivot = ref["pivot"]
+    prior = df.iloc[:-1]
+    return dict(
+        close=float(c.iloc[-1]), today=today, recent=recent, pivot=pivot,
+        ext_pct=(c.iloc[-1] / pivot - 1) * 100,
+        trend_ok=bool(c.iloc[-1] > sma50),
+        leader=bool(sma50 > sma200) if not np.isnan(sma200) else None,
+        near_high=bool(c.iloc[-1] >= 0.85 * c.tail(252).max()),
+        turnover=float((prior["Close"] * prior["Volume"]).tail(50).mean() / turnover_div),
+        tight=bool((recent or today)["tight"]),
+        base_low=float(df["Low"].tail(20).min()),
+        ema21=float(c.ewm(span=21, adjust=False).mean().iloc[-1]),
+        sma50=float(sma50), sma100=float(c.rolling(100).mean().iloc[-1]))
+
+
+def playbook_verdict(s, min_turnover, sme, catalyst, risk_cap):
+    r, notes = s["recent"], []
+    if not s["trend_ok"]:
+        return "AVOID - below 50-DMA", ["Trend floor failed: close is below the 50-DMA"]
+    if s["turnover"] < min_turnover and not sme:
+        return "AVOID - illiquid", ["Mainboard stock below the minimum daily traded value"]
+    if sme:
+        notes.append("SME / low-trade-count: tactical only, position capped at 5%")
+    if s["turnover"] < min_turnover and sme:
+        notes.append("Traded value is below the liquidity minimum: expect slippage and circuit risk")
+    if r and r["climax"]:
+        return "AVOID - climax candle", [f"Trigger day {r['date'].date()} was a climax (+{r['ret']:.1f}% or weak close)"]
+    if r:
+        mode = "high-volume breakout" if r["mode1"] else "high-CLV absorption"
+        if not r["tight"]:
+            status = "WATCH - trigger without a volume dry-up base"
+        elif s["ext_pct"] > 5:
+            status = "EXTENDED - wait for a pullback toward the pivot"
+        else:
+            status = "ENTRY SIGNAL"
+        notes.append(f"{mode} on {r['date'].date()} ({r['days_ago']} sessions ago): "
+                     f"RVOL {r['rvol']:.1f}x, CLV {r['clv']:.2f}")
+    elif s["tight"] and -5 <= s["ext_pct"] <= 0:
+        status = f"SETUP - set alert above pivot {s['pivot']:,.2f}"
+    else:
+        status = "NO SETUP"
+    if status == "ENTRY SIGNAL" and catalyst == "None":
+        status = "TECHNICAL SIGNAL - confirm a catalyst first"
+        notes.append("Playbook needs at least one catalyst (CANSLIM, PEAD, demerger, bulk/block deal)")
+    if risk_cap <= 0 and (status.startswith("ENTRY") or status.startswith("TECHNICAL")):
+        status += " (regime blocks: 0% risk)"
+    return status, notes
+
+
+def playbook_plan(df, s, capital, risk_pct, max_stop_pct, pos_cap_pct, sme, horizon):
+    pivot, close = s["pivot"], s["close"]
+    t1, t2, t3 = min(close, pivot), max(pivot * 1.001, min(close, pivot * 1.05)), pivot * 1.01
+    avg = 0.40 * t1 + 0.35 * t2 + 0.25 * t3
+    stop = max(s["base_low"] * 0.995, avg * (1 - max_stop_pct / 100))
+    rps = avg - stop
+    cap_pct = min(pos_cap_pct, 5.0) if sme else pos_cap_pct
+    shares = 0
+    if rps > 0 and risk_pct > 0:
+        shares = max(0, min(math.floor(capital * risk_pct / 100 / rps),
+                            math.floor(capital * cap_pct / 100 / avg)))
+    s1, s2 = math.floor(0.40 * shares), math.floor(0.35 * shares)
+    swing = horizon.startswith("Swing")
+    return dict(
+        tranches=[("T1 - initial trigger / support hold", 40, s1, round(t1, 2),
+                   "Price within 3% of the pivot, holding the 21-EMA, or the trigger candle itself"),
+                  ("T2 - confirmed pivot breakout", 35, s2, round(t2, 2),
+                   "Close above the pivot on >= 1.5x volume with CLV >= 0.45"),
+                  ("T3 - first low-volume pullback", 25, shares - s1 - s2, round(t3, 2),
+                   "Pullback on < 0.6x volume that holds above the pivot")],
+        avg_entry=round(avg, 2), stop=round(stop, 2), stop_pct=round(rps / avg * 100, 1),
+        shares=shares, value=round(shares * avg), value_pct=round(shares * avg / capital * 100, 1),
+        risk_rs=round(shares * rps), cap_pct=cap_pct,
+        t20=round(avg * 1.20, 2), t25=round(avg * 1.25, 2), breakeven=round(avg, 2),
+        trail_primary=round(s["ema21"] if swing else s["sma50"], 2),
+        trail_primary_name="21-EMA" if swing else "50-DMA",
+        trail_wide=round(s["sma50"] if swing else s["sma100"], 2),
+        trail_wide_name="50-DMA" if swing else "100-DMA")
+
+
+def exit_status(df, entry_price, entry_date, pivot, stop, horizon):
+    """Check an open position against the 4-layer exit system."""
+    sub = df.loc[pd.Timestamp(entry_date):]
+    if len(sub) < 1:
+        return None
+    c, v = df["Close"], df["Volume"]
+    swing = horizon.startswith("Swing")
+    trail = c.ewm(span=21, adjust=False).mean() if swing else c.rolling(50).mean()
+    avg50 = v.rolling(50).mean().shift(1)
+    after = sub.iloc[1:]
+    ev = []                                              # (date, text)
+    low_hit = after.index[after["Low"] <= stop]
+    if len(low_hit):
+        ev.append((low_hit[0], f"Layer 1: hard stop {stop:,.2f} touched"))
+    if entry_price >= pivot:
+        early = after.iloc[:5]
+        fb = early.index[early["Close"] < pivot]
+        if len(fb):
+            ev.append((fb[0], f"Layer 1: failed breakout, closed back below pivot {pivot:,.2f}"))
+    for d in after.index:
+        i = c.index.get_loc(d)
+        rvol = v.iloc[i] / avg50.iloc[i] if avg50.iloc[i] else np.nan
+        if rvol >= 3.5 and _clv(df["High"].iloc[i], df["Low"].iloc[i], c.iloc[i]) <= -0.5:
+            ev.append((d, f"Layer 4: climax reversal (RVOL {rvol:.1f}x, CLV <= -0.5)"))
+            break
+    for d in after.index:
+        i = c.index.get_loc(d)
+        if (c.iloc[i] < trail.iloc[i] and c.iloc[i] < c.iloc[i - 1]
+                and v.iloc[i] >= HEAVY_SELL * avg50.iloc[i]):
+            ev.append((d, f"Layer 3: close below {'21-EMA' if swing else '50-DMA'} on heavy selling volume"))
+            break
+    hit20 = after.index[after["High"] >= entry_price * 1.20]
+    reached, exception = bool(len(hit20)), False
+    if reached:
+        exception = len(sub.loc[:hit20[0]]) - 1 <= 15            # within ~3 weeks
+        be = after.loc[hit20[0]:].iloc[1:]
+        be_hit = be.index[be["Close"] < entry_price]
+        if len(be_hit):
+            ev.append((be_hit[0], "Layer 2: closed below breakeven after the +20% partial"))
+    ev.sort(key=lambda x: x[0])
+    cur = float(c.iloc[-1])
+    if ev:
+        action = f"EXIT - {ev[0][1]} on {ev[0][0].date()}"
+    elif reached:
+        action = ("HOLD full size for 8 weeks (+20% came within 3 weeks)" if exception
+                  else "HOLD 2/3, sell 1/3 at +20% if not done, stop at breakeven")
+    else:
+        action = "HOLD - no exit rule has fired"
+    return dict(action=action, events=[f"{d.date()}: {t}" for d, t in ev], pnl=(cur / entry_price - 1) * 100,
+                sessions=len(sub) - 1, reached20=reached, exception=exception)
