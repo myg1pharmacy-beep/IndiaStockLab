@@ -136,7 +136,8 @@ def detect_patterns(df):
 
 
 # ---------------------------- PER STOCK -----------------------------
-def analyze(sym, df, nifty_close):
+def analyze(sym, df, nifty_close, turnover_div=1e7):
+    """turnover_div: 1e7 gives INR crore, 1e6 gives USD millions."""
     if len(df) < 130:
         return None
     c, h, l, v = df["Close"], df["High"], df["Low"], df["Volume"]
@@ -174,7 +175,7 @@ def analyze(sym, df, nifty_close):
         off_high=round((1 - c.iloc[-1] / c252.max()) * 100, 1),
         new_high=bool(c.iloc[-1] >= c252.max() * 0.995),
         new_low=bool(c.iloc[-1] <= c252.min() * 1.005),
-        turnover_cr=round((prior["Close"] * prior["Volume"]).tail(50).mean() / 1e7, 1),
+        turnover=round((prior["Close"] * prior["Volume"]).tail(50).mean() / turnover_div, 1),
         rvol=round(float(today["Volume"] / avg50), 2) if avg50 else np.nan,
         clv=round(float(clv), 2),
         dry_days=int((win["Volume"] < 0.6 * avg50).sum()),
