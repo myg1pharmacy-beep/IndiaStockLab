@@ -8,6 +8,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 import engine as E
+import screener as S
 
 st.set_page_config(page_title="NSE & US Market Lab", page_icon="📈", layout="wide")
 
@@ -40,6 +41,19 @@ VOL_PROXY = {"^NSEI": "NIFTYBEES.NS", "^NSEBANK": "BANKBEES.NS",
 def get_history(ticker, period="2y"):
     df = E.flatten(yf.download(ticker, period=period, auto_adjust=True, progress=False))
     return df.dropna(subset=["Close"])
+
+
+@st.cache_data(ttl=7 * 86400, show_spinner=False)
+def name_search(name):
+    """Last-resort company name -> NSE symbol lookup via Yahoo search (verify results)."""
+    try:
+        for q in yf.Search(name, max_results=5).quotes:
+            sy = q.get("symbol", "")
+            if sy.endswith(".NS"):
+                return sy[:-3]
+    except Exception:
+        pass
+    return None
 
 
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
@@ -396,6 +410,53 @@ elif page == "Playbook":
     st.caption("Regime and liquidity gate, trend floor, volume triggers, 3-tranche entries and the 4-layer exit system. "
                "Fundamental catalysts (CANSLIM, PEAD, demerger, bulk/block deals) can't be fetched, so tick them yourself "
                "in the table. Sizes use your sidebar capital as the active-sleeve capital.")
+    SCREENER_QUERY = """EPS latest quarter > EPS preceding year quarter * 1.25 AND
+Sales latest quarter > Sales preceding year quarter * 1.20 AND
+Net profit > Net profit preceding quarter AND
+Return on equity > 17 AND
+Current price > DMA 50 AND
+DMA 50 > DMA 200 AND
+Volume > Volume 1month average * 1.5 AND
+(Change in FII holding > 0 OR Change in DII holding > 0) AND
+Market Capitalization > 200"""
+    canslim = set()
+    if market.startswith("India"):
+        with st.expander("CANSLIM filter from Screener.in (fundamentals)", expanded=False):
+            st.markdown("1. On screener.in open **Screens → Create a new screen**, paste this query and run it.")
+            st.code(SCREENER_QUERY, language="text")
+            st.markdown("2. Click **Export** on the results, then upload the file here (or paste the NSE symbols). "
+                        "Every stock in the file has passed all the fundamental tests; the app adds the price "
+                        "and volume checks, the regime gate and the entry and exit plan. "
+                        "Your playbook also asks for 3-year profit CAGR above 20%. You can add "
+                        "`Profit growth 3Years > 20` to the query to cover it.")
+            fup = st.file_uploader("Screener.in export (.xlsx or .csv)", type=["xlsx", "csv"], key="scr_file")
+            pasted = st.text_area("...or paste NSE symbols (comma or space separated)", key="scr_paste")
+            if fup is not None:
+                try:
+                    rows = S.read_rows(fup, fup.name)
+                    try:
+                        uni_df = fetch_universe("Nifty 500")
+                    except Exception:
+                        uni_df = None
+                    with st.spinner("Matching companies to NSE symbols..."):
+                        got, verify, unmatched = S.resolve(rows, uni_df, name_search)
+                    canslim |= set(got)
+                    st.success(f"{len(got)} symbols read from the file.")
+                    if verify:
+                        st.warning("Matched by name search, please verify: " + "; ".join(verify))
+                    if unmatched:
+                        st.warning("Could not match (paste their NSE symbols above): " + ", ".join(unmatched))
+                except Exception as e:
+                    st.error(f"Could not read that file ({e}).")
+            for t in pasted.replace(",", " ").split():
+                canslim.add(S.clean_symbol(t))
+            if canslim:
+                st.write(f"**{len(canslim)} CANSLIM stocks:** " + ", ".join(sorted(canslim)))
+                st.button("Analyze these in the Playbook", key="scr_use",
+                          on_click=lambda: st.session_state.update(
+                              {f"pbs_{market}": ", ".join(sorted(canslim))}))
+    else:
+        st.info("The Screener.in CANSLIM filter is India-only. For US stocks, tick the catalyst yourself in the table.")
     txt = st.text_input("Stocks to analyze (comma or space separated)", mk["default_watch"], key=f"pbs_{market}")
     syms = []
     for t in txt.replace(",", " ").split():
@@ -410,10 +471,10 @@ elif page == "Playbook":
     if not syms:
         st.info("Enter at least one symbol.")
         st.stop()
-    tbl0 = pd.DataFrame({"Symbol": syms, "Catalyst": "None", "SME": False,
+    tbl0 = pd.DataFrame({"Symbol": syms, "Catalyst": ["CANSLIM" if x in canslim else "None" for x in syms], "SME": False,
                          "Entry price": np.nan, "Entry date": pd.to_datetime(pd.Series([pd.NaT] * len(syms)))})
     ed = st.data_editor(
-        tbl0, hide_index=True, disabled=["Symbol"], key=f"pbed_{market}_{'|'.join(syms)}",
+        tbl0, hide_index=True, disabled=["Symbol"], key=f"pbed_{market}_{'|'.join(syms)}_{len(canslim)}",
         column_config={
             "Catalyst": st.column_config.SelectboxColumn(
                 options=["None", "CANSLIM", "PEAD", "Demerger / spin-off", "Bulk / block deal"]),
@@ -463,6 +524,37 @@ elif page == "Playbook":
                 st.write("• " + n_)
             st.write(f"Today: RVOL {tr['rvol']:.1f}x, CLV {tr['clv']:.2f}, "
                      f"change {tr['ret']:+.1f}%, {scan['ext_pct']:+.1f}% vs pivot {cur}{scan['pivot']:,.2f}.")
+
+            st.markdown("**CANSLIM checklist**")
+            mm = st.session_state.get(MKEY)
+            rs_txt = ad_txt = "load a scan (Overview / RS Leaders)"
+            rs_ok = ad_ok = None
+            if mm is not None and sym in set(mm["symbol"]):
+                mr = mm[mm["symbol"] == sym].iloc[0]
+                rs_ok, ad_ok = int(mr["rs_rating"]) >= 80, mr["acc_dist"] in ("A", "B")
+                rs_txt, ad_txt = f"RS rating {int(mr['rs_rating'])}", f"Acc/Dist grade {mr['acc_dist']}"
+            fund = market.startswith("India")
+            in_l = sym in canslim
+
+            def mark(ok):
+                return "✅" if ok else ("—" if ok is None else "❌")
+            cl = pd.DataFrame([
+                ["C", "Quarterly EPS >= +25% YoY, sales >= +20% YoY, profit up QoQ",
+                 (mark(True) + " passes your Screener.in query") if in_l else
+                 ("❌ not in your Screener.in list" if canslim else "— load your Screener.in list" if fund else "— check manually")],
+                ["A", "ROE > 17%, 3-year profit CAGR > 20%",
+                 (mark(True) + " ROE (query); CAGR needs the extra query line") if in_l else "— not confirmed"],
+                ["N", "Within 15% of the 52-week high and above the 50-DMA",
+                 mark(scan["near_high"] and scan["trend_ok"])],
+                ["S", "Volume dry-up base, then a volume expansion",
+                 f"{mark(scan['tight'])} dry-up base; today RVOL {tr['rvol']:.1f}x"],
+                ["L", "Market leader: RS rating >= 80", f"{mark(rs_ok)} {rs_txt}"],
+                ["I", "FII/DII holding rising, Acc/Dist grade A or B",
+                 f"{mark(True) if in_l else '—'} holding change (Screener query); {mark(ad_ok)} {ad_txt}"],
+                ["M", "Market direction supports buying",
+                 f"{mark(risk_cap > 0)} {bench_reg['label']} (risk cap {risk_cap}%)"]],
+                columns=["", "Test", "Status"])
+            st.dataframe(cl, width="stretch", hide_index=True)
 
             st.markdown("**Entry plan (3 tranches)**")
             tdf = pd.DataFrame(plan["tranches"], columns=["Tranche", "% of position", "Shares",
