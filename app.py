@@ -15,6 +15,7 @@ import json
 import deals as D
 import newsfeed as NF
 import store as ST
+import markethistory as MH
 
 st.set_page_config(page_title="NSE & US Market Lab", page_icon="📈", layout="wide")
 
@@ -45,6 +46,26 @@ def _add_wl(sym):
         db_save()
 
 UA = {"User-Agent": "Mozilla/5.0"}
+MARKET_RULES_NOTE = """
+**Distribution day:** the index falls at least 0.2% on higher volume than the day before. A distribution day is counted for
+25 sessions, dropped early if the index later closes 5% above it, and counted only since the current uptrend began.
+
+**Confirmed uptrend to under pressure:** 6 distribution days. **To correction:** 7. (Calibrated against MarketSmith India's
+Nifty dates; the 5-6 often quoted in books produced earlier signals than the website showed.)
+
+**Correction to rally attempt:** the first up-close at least two sessions after the day of the latest low. Undercutting that low
+during the day restarts the count; undercutting it during a rally attempt sends the market back to correction.
+
+**Rally attempt to confirmed uptrend (follow-through day):** a gain of at least 1.25% on volume above the previous day, on the
+fourth day of the attempt or later. The new uptrend starts the next day.
+
+**Dates:** the status shown for a date is the one set by the previous day's close, so a signal on Friday starts on Saturday.
+
+**Not verified:** how an 'under pressure' market returns to 'confirmed' without a new correction (it did not happen in the
+31-Mar to 16-Oct-2026 sample). The app uses: 2 or fewer distribution days and a close at a 52-week high. Everything
+before 31-Mar-2026 is also untested against the website. The thresholds were fitted to 11 transitions, so treat them as a close
+approximation, not the website's exact formula.
+"""
 REGION = {"India (NSE)": "IN", "US (NYSE / Nasdaq)": "US"}
 NEWS_QUERIES = {
     "India (NSE)": ["Indian stock market today", "stocks to watch NSE", "Nifty stocks news", "bags order worth crore",
@@ -161,7 +182,7 @@ market = st.sidebar.radio("Market", list(MARKETS), key="market",
                           on_change=lambda: st.session_state.update(page="Global Overview"))
 mk = MARKETS[market]
 cur, unit = mk["cur"], mk["unit"]
-page = st.sidebar.radio("Page", ["Global Overview", "Market Direction", "News & Buzz", "Research", "RS Leaders",
+page = st.sidebar.radio("Page", ["Global Overview", "Market Direction", "Market Condition History", "News & Buzz", "Research", "RS Leaders",
                                  "Base Patterns", "Industry Groups", "CANSLIM Screen", "Playbook", "Positions",
                                  "Watchlist", "Stock Checkup", "Saved Data"], key="page")
 st.sidebar.markdown("---")
@@ -472,6 +493,28 @@ elif page == "Market Direction":
     c3.caption(f"200 SMA: {reg['sma200']:,.0f}")
     c4.metric("Distribution days (25)", reg["dist_count"] if reg["dist_count"] is not None else "n/a")
     st.info(f"**Status:** {reg['label']}  |  **Follow-through:** {E.follow_through(idx)}")
+    try:
+        _ms, _mp, _mi = MH.market_condition_history(idx, vol["Volume"] if vol is not None else None)
+        st.caption(f"Four-state condition: {MH.ICON[_mp.iloc[-1]['state']]} **{_mp.iloc[-1]['state']}** since "
+                   f"{_mp.iloc[-1]['start'].strftime('%d-%b-%Y')} (full table on the Market Condition History page)")
+    except Exception:
+        pass
+    with st.expander("Notes: why market direction matters and how to act on it", expanded=False):
+        st.markdown("""
+**Why it matters.** A widely quoted finding behind the CANSLIM method is that roughly three out of four stocks move with the
+general market. Trade in the direction of the trend, and be most selective when it is not supportive.
+
+| Condition | Meaning | What to do |
+| :--- | :--- | :--- |
+| 🟢 Confirmed uptrend | A follow-through day has confirmed a new uptrend and distribution is light | Best time for new buys on proper breakouts. Build positions gradually and add only while the market and your stocks hold up |
+| 🟤 Uptrend under pressure | Institutional selling is building and the uptrend may be tiring | Be very selective with new buys, favour only exceptional stocks, set a defensive sell price on every holding |
+| ⚪ Rally attempt | A correction low is in and the index is trying to recover | No new buying yet. Wait for a follow-through day. The attempt fails if the low is undercut |
+| 🔴 Correction | Most stocks follow the index lower | Avoid new buys, sell weak holdings and cut losses at 7-8%, raise cash, and use the time to build a watch list of strong stocks for the next uptrend |
+
+**Signals tracked:** distribution days (heavy selling) and follow-through days (a strong rally on rising volume that confirms a
+new uptrend). The exact rules and thresholds are on the Market Condition History page. Watch the major indexes, especially the
+Nifty 50 for India and the Nasdaq and S&P 500 for the US.
+""")
     if vol is None:
         st.warning("No usable volume for this index on Yahoo, so distribution days can't be counted.")
     elif vol is not idx:
@@ -569,6 +612,94 @@ elif page == "Industry Groups":
             st.dataframe(m[m["industry"] == pick].sort_values("rs_rating", ascending=False)
                          [["symbol", "close", "rs_rating", "acc_dist", "ret_3m", "off_high", "pattern"]],
                          width="stretch", hide_index=True)
+
+elif page == "Market Condition History":
+    st.header(f"Market Condition History: {market}")
+    st.caption("Four-state history (confirmed uptrend, uptrend under pressure, rally attempt, correction) rebuilt from index "
+               "prices and volume, in the same layout as MarketSmith India's Market Condition History so you can compare.")
+    mc1, mc2 = st.columns(2)
+    mname = mc1.selectbox("Index", list(mk["indices"]), key=f"mch_idx_{market}")
+    mticker = mk["indices"][mname]
+    msrc = mc2.radio("Data source", ["Yahoo Finance", "Upload a history file (Investing.com format)"],
+                     key=f"mch_src_{market}", horizontal=True)
+    mh_df = mh_vol = None
+    if msrc.startswith("Upload"):
+        mf = st.file_uploader("Index history file (Date, Price, Open, High, Low, Vol., Change %; CSV or tab separated)",
+                              type=["csv", "txt", "tsv"], key=f"mch_up_{market}")
+        if mf is not None:
+            try:
+                mh_df = MH.read_investing(mf)
+            except Exception as e:
+                st.error(f"Could not read that file ({e})")
+    else:
+        try:
+            mh_df = get_history(mticker, "5y")
+            if mh_df["Volume"].tail(60).sum() == 0:
+                mh_vol = get_history(VOL_PROXY[mticker], "5y")["Volume"] if mticker in VOL_PROXY else None
+                if mh_vol is not None:
+                    st.caption(f"Yahoo has no volume for {mname}, so volume comes from {VOL_PROXY[mticker]}. Distribution days "
+                               "can differ from the index's own volume: upload the Investing.com file to match MarketSmith.")
+        except Exception as e:
+            st.error(f"Could not load {mname} from Yahoo Finance ({e})")
+    if mh_df is not None:
+        with st.expander("Rule settings (calibrated to MarketSmith India's Nifty dates)"):
+            r1, r2, r3, r4 = st.columns(4)
+            prm = dict(pressure_n=r1.number_input("Distribution days for 'under pressure'", 3, 10, MH.DEFAULTS["pressure_n"]),
+                       correction_n=r2.number_input("Distribution days for 'correction'", 4, 12, MH.DEFAULTS["correction_n"]),
+                       ftd_gain=r3.number_input("Follow-through gain (%)", 0.5, 3.0, MH.DEFAULTS["ftd_gain"], 0.05),
+                       ra_sessions=r4.number_input("Rally attempt: sessions after the low", 1, 4, MH.DEFAULTS["ra_sessions"]))
+        try:
+            mstates, mper, minfo = MH.market_condition_history(mh_df, mh_vol, **prm)
+        except ValueError as e:
+            st.warning(f"{e}. Yahoo often has no index volume: upload the Investing.com file instead.")
+            st.stop()
+        cur_state, since = mper.iloc[-1]["state"], mper.iloc[-1]["start"]
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Current condition", cur_state)
+        k2.metric("Since", since.strftime("%d-%b-%Y"))
+        k3.metric("Distribution days (this uptrend)", minfo["dist_count"] if minfo["dist_count"] is not None else "n/a")
+        k4.metric("Data through", minfo["last_date"].strftime("%d-%b-%Y"))
+        warm = mh_df.index[min(len(mh_df) - 1, 120)].strftime("%d-%b-%Y")
+        st.caption(f"{len(mh_df)} sessions loaded. Periods before about {warm} depend on a starting assumption (the first "
+                   "session is treated as an uptrend), so compare from there onwards. Start dates are the day after the "
+                   "signal close, as on MarketSmith.")
+        left, right = st.columns([2, 3])
+        with left:
+            st.subheader("History")
+            shown = MH.display_table(mper)
+            st.dataframe(shown, width="stretch", hide_index=True, height=620)
+            st.download_button("Download CSV", shown.to_csv(index=False), "market_condition_history.csv")
+            if st.button("Save this history", key="mch_save"):
+                ST.add_snapshot(db, "market-history", market, dict(index=mname, source=msrc, through=str(minfo["last_date"].date())),
+                                json.loads(shown.to_json(orient="records")))
+                db_save()
+                st.toast("History saved (see Saved Data)")
+        with right:
+            st.subheader("Price with condition bands")
+            cut = mh_df.index[-min(len(mh_df), 500)]
+            fig = go.Figure(go.Scatter(x=mh_df.loc[cut:].index, y=mh_df.loc[cut:, "Close"], name=mname,
+                                       line=dict(color="#111827", width=1.5)))
+            for _, r_ in mper.iterrows():
+                x1 = r_["end"] if pd.notna(r_["end"]) else mh_df.index[-1]
+                if x1 >= cut:
+                    fig.add_vrect(x0=max(r_["start"], cut), x1=x1 + pd.Timedelta(days=1), fillcolor=MH.COLOR[r_["state"]],
+                                  opacity=0.18, line_width=0)
+            fig.update_layout(height=620, margin=dict(l=10, r=10, t=10, b=10), showlegend=False)
+            st.plotly_chart(fig, width="stretch", key=f"mch_chart_{market}")
+            st.caption("Green: confirmed uptrend | brown: under pressure | grey: rally attempt | red: correction")
+        with st.expander("Compare with MarketSmith India", expanded=True):
+            st.caption("One row per line: start date, end date, trend (confirmed / pressure / rally / correction). The rows "
+                       "below are the ones from your screenshot (Nifty, 31-Mar-2026 to now). Paste more rows from the website "
+                       "to test earlier periods.")
+            ref = st.text_area("MarketSmith rows", MH.DEFAULT_REFERENCE if mname == "Nifty 50" else "", height=230,
+                               key=f"mch_ref_{market}_{mname}")
+            cmp_df = MH.compare(ref, mper)
+            if len(cmp_df):
+                ok = int((cmp_df["Match"] == "✅").sum())
+                (st.success if ok == len(cmp_df) else st.warning)(f"{ok} of {len(cmp_df)} reference rows match on start date and trend.")
+                st.dataframe(cmp_df, width="stretch", hide_index=True)
+        with st.expander("Rules used (and what is not verified)"):
+            st.markdown(MARKET_RULES_NOTE)
 
 elif page == "News & Buzz":
     st.header(f"News & Buzz: {market}")
