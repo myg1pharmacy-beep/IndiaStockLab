@@ -17,7 +17,7 @@ import newsfeed as NF
 import store as ST
 import markethistory as MH
 
-st.set_page_config(page_title="NSE & US Market Lab", page_icon="📈", layout="wide")
+st.set_page_config(page_title="India Stock Lab", page_icon="📈", layout="wide")
 
 # ---- optional password gate (set APP_PASSWORD in Streamlit secrets) and saved data ----
 try:
@@ -175,7 +175,7 @@ def build_dataset(symbols: tuple, industries: tuple, suffix: str, bench: str, di
 
 
 # ----------------------------- SIDEBAR ------------------------------
-st.sidebar.title("📈 Market Lab")
+st.sidebar.title("📈 India Stock Lab")
 if "page" not in st.session_state:
     st.session_state["page"] = "Global Overview"
 market = st.sidebar.radio("Market", list(MARKETS), key="market",
