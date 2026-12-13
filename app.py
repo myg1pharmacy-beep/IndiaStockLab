@@ -520,6 +520,181 @@ def metrics_rows(symbols):
     return out
 
 
+POOL_CATS = ["CANSLIM", "PEAD", "Big orders", "Demerger"]
+POOL_TO_CATALYST = {"CANSLIM": "CANSLIM", "PEAD": "PEAD", "Big orders": "Bulk / block deal", "Demerger": "Demerger / spin-off"}
+
+
+def _g(v, nd=0):
+    return None if v is None else round(v, nd) if nd else round(v)
+
+
+def strat_canslim(base, vol_x, max_fund, mcap_ok):
+    rows = []
+    cand = base[(base["trig1"] | base["trig2"]) & base["uptrend"] & (base["off_high"] <= 15)
+                & (base["rvol21"] >= vol_x)].sort_values("rs_rating", ascending=False).head(max_fund)
+    for _, r in cand.iterrows():
+        ev = fund_eval(r["symbol"])
+        if ev["result"] == "FAIL" or not mcap_ok(ev):
+            continue
+        rows.append({"symbol": r["symbol"], "industry": r["industry"], "close": r["close"], "1D %": r["chg_1d"],
+                     "RS": r["rs_rating"], "Vol x 1M": r["rvol21"], "CLV": r["clv"],
+                     "trigger": "Breakout" if r["trig1"] else "Absorption", "off high %": r["off_high"],
+                     "EPS YoY %": _g(ev["eps_pct"]), "Sales YoY %": _g(ev["sales_pct"]), "ROE %": _g(ev["roe"], 1),
+                     "Mcap": _g(ev["mcap_u"]), "CANSLIM (Yahoo)": ev["result"]})
+    return pd.DataFrame(rows)
+
+
+def strat_pead(base, vol_x, max_fund, mcap_ok):
+    rows = []
+    cand = base[base["pead_gap"].notna() & base["pead_held"] & (base["rvol21"] >= vol_x)
+                & base["above50"]].sort_values("rs_rating", ascending=False).head(max_fund)
+    for _, r in cand.iterrows():
+        ev = fund_eval(r["symbol"])
+        if not mcap_ok(ev):
+            continue
+        rows.append({"symbol": r["symbol"], "industry": r["industry"], "close": r["close"], "RS": r["rs_rating"],
+                     "gap %": r["pead_gap"], "days since gap": r["pead_days"], "Vol x 1M": r["rvol21"],
+                     "EPS YoY %": _g(ev["eps_pct"]),
+                     "earnings growth >= 25%": "✅" if ev["tests"]["eps"] else ("—" if ev["tests"]["eps"] is None else "❌"),
+                     "Mcap": _g(ev["mcap_u"])})
+    return pd.DataFrame(rows)
+
+
+def strat_big_orders(bulk_f, block_f, use_news, vol_x, pmin, pmax, mcap_ok):
+    rows, src = [], {}
+    for kind, f_ in (("Bulk", bulk_f), ("Block", block_f)):
+        if f_ is None:
+            continue
+        try:
+            summ = D.summarize(D.read_deals(f_, f_.name))
+        except Exception as e:
+            st.error(f"Could not read the {kind.lower()} deals file ({e})")
+            continue
+        for _, d_ in summ.iterrows():
+            sym_ = d_["symbol"]
+            if kind == "Block":
+                val = d_["value"] / 1e7
+                if val >= 25:
+                    src.setdefault(sym_, []).append(f"Block buy ₹{val:,.0f} Cr")
+            else:
+                try:
+                    pct = d_["qty"] / float(yf.Ticker(sym_ + mk["suffix"]).fast_info["shares"]) * 100
+                except Exception:
+                    pct = None
+                if pct is not None and pct > 0.5:
+                    src.setdefault(sym_, []).append(f"Bulk buy {pct:.2f}% of equity")
+    if use_news:
+        nb = st.session_state.get(f"buzz_{market}")
+        if nb is None:
+            nb = run_buzz(3, [l_ for l_ in news_sources() if l_.startswith("Google")], "")
+            st.session_state[f"buzz_{market}"] = nb
+        if not nb["agg"].empty:
+            for s_ in nb["agg"][nb["agg"]["order_win"]]["symbol"]:
+                src.setdefault(s_, []).append("Order-win headline")
+    mt = metrics_rows(list(src))
+    if len(mt):
+        mt = mt[(mt["rvol21"] >= vol_x) & mt["above50"] & (mt["close"] >= pmin) & (mt["close"] <= pmax)]
+    for _, r in mt.iterrows():
+        ev = fund_eval(r["symbol"])
+        if not mcap_ok(ev):
+            continue
+        rows.append({"symbol": r["symbol"], "close": r["close"], "1D %": r["chg_1d"], "Vol x 1M": r["rvol21"],
+                     "off high %": r["off_high"], "order signal": "; ".join(src[r["symbol"]]), "Mcap": _g(ev["mcap_u"])})
+    return pd.DataFrame(rows)
+
+
+def strat_demerger(dem_text, vol_x, min_mcap=500):
+    rows = []
+    for s_ in [x.strip().upper().replace(mk["suffix"], "") for x in dem_text.replace(" ", ",").split(",") if x.strip()]:
+        try:
+            dfd = get_history(s_ + mk["suffix"])
+            if len(dfd) < 70:
+                rows.append({"symbol": s_, "status": f"Only {len(dfd)} sessions of history"})
+                continue
+            sc = E.playbook_scan(dfd, mk["div"])
+            ev = fund_eval(s_)
+            if ev["mcap_u"] is not None and ev["mcap_u"] <= min_mcap:
+                continue
+            stt, _ = E.playbook_verdict(sc, mk["min_to"], False, "Demerger / spin-off", risk_cap)
+            t_ = sc["today"]
+            rows.append({"symbol": s_, "sessions listed": len(dfd), "under 1 year": "✅" if len(dfd) < 252 else "❌",
+                         "close": round(sc["close"], 2), "Vol x 50D": round(t_["rvol"], 1), "CLV": round(t_["clv"], 2),
+                         "volume ok": "✅" if t_["rvol"] >= vol_x else "—", "Mcap": _g(ev["mcap_u"]), "status": stt})
+        except Exception as e:
+            rows.append({"symbol": s_, "status": f"No data ({type(e).__name__})"})
+    return pd.DataFrame(rows)
+
+
+def build_pool(m, cats, min_rs, vol_x, max_fund, cmin, cmax, bulk_f, block_f, use_news, dem_text, canslim_set):
+    base = m[(m["rs_rating"] >= min_rs) & (m["turnover"] >= mk["min_to"])]
+
+    def mcap_ok(ev):
+        return ev["mcap_u"] is None or (cmin <= ev["mcap_u"] <= cmax)
+    tags = {}
+
+    def tag(sym, cat, detail):
+        t = tags.setdefault(sym, dict(cats=[], det=[]))
+        if cat not in t["cats"]:
+            t["cats"].append(cat)
+        t["det"].append(f"{cat}: {detail}")
+    if "CANSLIM" in cats:
+        for _, r in strat_canslim(base, vol_x, max_fund, mcap_ok).iterrows():
+            tag(r["symbol"], "CANSLIM", f"{r['trigger']} on {r['Vol x 1M']}x volume, EPS {r['EPS YoY %']}%, "
+                                          f"sales {r['Sales YoY %']}%, ROE {r['ROE %']}% ({r['CANSLIM (Yahoo)']})")
+        cs_ = st.session_state.get(f"cs::{MKEY}")
+        if cs_ is not None and len(cs_):
+            for s_ in cs_[cs_["Result"] == "PASS"]["Symbol"]:
+                tag(s_, "CANSLIM", "passed the CANSLIM Screen page")
+        for s_ in sorted(canslim_set):
+            tag(s_, "CANSLIM", "on your Screener.in list")
+    if "PEAD" in cats:
+        for _, r in strat_pead(base, vol_x, max_fund, mcap_ok).iterrows():
+            tag(r["symbol"], "PEAD", f"gap up {r['gap %']}% {r['days since gap']} sessions ago, still holding, "
+                                       f"volume {r['Vol x 1M']}x, EPS {r['EPS YoY %']}%")
+    if "Big orders" in cats:
+        for _, r in strat_big_orders(bulk_f, block_f, use_news, vol_x, 0.0, 1e9, mcap_ok).iterrows():
+            tag(r["symbol"], "Big orders", f"{r['order signal']}, volume {r['Vol x 1M']}x")
+    if "Demerger" in cats and dem_text.strip():
+        for _, r in strat_demerger(dem_text, vol_x).iterrows():
+            if "close" in r and pd.notna(r.get("close")):
+                tag(r["symbol"], "Demerger", f"{r['sessions listed']} sessions listed, volume {r['Vol x 50D']}x, "
+                                               f"market cap {r['Mcap']}")
+    if not tags:
+        return pd.DataFrame()
+    mt = metrics_rows(list(tags))
+    mtd = {r["symbol"]: r for _, r in mt.iterrows()} if len(mt) else {}
+    mm = st.session_state.get(MKEY)
+    rows = []
+    for sym, t in tags.items():
+        try:
+            df = get_history(sym + mk["suffix"])
+            sc = E.playbook_scan(df, mk["div"]) if len(df) >= 70 else None
+            ev = fund_eval(sym)
+            primary = POOL_TO_CATALYST[t["cats"][0]]
+            status = E.playbook_verdict(sc, mk["min_to"], False, primary, risk_cap)[0] if sc else "Short history"
+            r = mtd.get(sym)
+            rs = r["rs_rating"] if r is not None and "rs_rating" in r else np.nan
+            if mm is not None and sym in set(mm["symbol"]):
+                rs = mm[mm["symbol"] == sym].iloc[0]["rs_rating"]
+            c = df["Close"]
+            rows.append({"symbol": sym, "Catalysts": ", ".join(t["cats"]), "Status": status,
+                         "Close": round(float(c.iloc[-1]), 2), "1D %": round(float(c.iloc[-1] / c.iloc[-2] - 1) * 100, 2),
+                         "RS": rs, "Vol x 50D": round(sc["today"]["rvol"], 1) if sc else np.nan,
+                         "Pivot": round(sc["pivot"], 2) if sc else np.nan,
+                         "vs pivot %": round(sc["ext_pct"], 1) if sc else np.nan,
+                         "Mcap": _g(ev["mcap_u"]), "Evidence": " || ".join(t["det"])})
+        except Exception:
+            continue
+    out = pd.DataFrame(rows)
+    if out.empty:
+        return out
+    rank = out["Status"].map(lambda s: 0 if s.startswith("ENTRY") else 1 if s.startswith("TECHNICAL") else
+                             2 if s.startswith("SETUP") else 3 if s.startswith(("WATCH", "EXTENDED")) else 4)
+    out["_n"] = out["Catalysts"].str.count(",") + 1
+    out["_r"] = rank
+    return out.sort_values(["_n", "_r", "RS"], ascending=[False, True, False]).drop(columns=["_n", "_r"]).reset_index(drop=True)
+
+
 def watch_status(sym):
     try:
         df = get_history(sym + mk["suffix"])
@@ -968,104 +1143,15 @@ elif page == "Research":
             if run:
                 with st.spinner("Running the strategies..."):
                     for strat in strategies:
-                        rows = []
                         if strat.startswith("CANSLIM"):
-                            cand = base[(base["trig1"] | base["trig2"]) & base["uptrend"] & (base["off_high"] <= 15)
-                                        & (base["rvol21"] >= vol_x)].sort_values("rs_rating", ascending=False).head(max_fund)
-                            for _, r in cand.iterrows():
-                                ev = fund_eval(r["symbol"])
-                                if ev["result"] == "FAIL" or not mcap_ok(ev):
-                                    continue
-                                rows.append({"symbol": r["symbol"], "industry": r["industry"], "close": r["close"],
-                                             "1D %": r["chg_1d"], "RS": r["rs_rating"], "Vol x 1M": r["rvol21"],
-                                             "CLV": r["clv"], "trigger": "Breakout" if r["trig1"] else "Absorption",
-                                             "off high %": r["off_high"],
-                                             "EPS YoY %": None if ev["eps_pct"] is None else round(ev["eps_pct"]),
-                                             "Sales YoY %": None if ev["sales_pct"] is None else round(ev["sales_pct"]),
-                                             "ROE %": None if ev["roe"] is None else round(ev["roe"], 1),
-                                             "Mcap": None if ev["mcap_u"] is None else round(ev["mcap_u"]),
-                                             "CANSLIM (Yahoo)": ev["result"]})
-                            results["CANSLIM + volume breakout"] = pd.DataFrame(rows)
+                            results["CANSLIM + volume breakout"] = strat_canslim(base, vol_x, max_fund, mcap_ok)
                         elif strat.startswith("PEAD"):
-                            cand = base[base["pead_gap"].notna() & base["pead_held"] & (base["rvol21"] >= vol_x)
-                                        & base["above50"]].sort_values("rs_rating", ascending=False).head(max_fund)
-                            for _, r in cand.iterrows():
-                                ev = fund_eval(r["symbol"])
-                                if not mcap_ok(ev):
-                                    continue
-                                rows.append({"symbol": r["symbol"], "industry": r["industry"], "close": r["close"],
-                                             "RS": r["rs_rating"], "gap %": r["pead_gap"], "days since gap": r["pead_days"],
-                                             "Vol x 1M": r["rvol21"],
-                                             "EPS YoY %": None if ev["eps_pct"] is None else round(ev["eps_pct"]),
-                                             "earnings growth >= 25%": "✅" if ev["tests"]["eps"] else ("—" if ev["tests"]["eps"] is None else "❌"),
-                                             "Mcap": None if ev["mcap_u"] is None else round(ev["mcap_u"])})
-                            results["PEAD + high volume"] = pd.DataFrame(rows)
+                            results["PEAD + high volume"] = strat_pead(base, vol_x, max_fund, mcap_ok)
                         elif strat.startswith("Big orders"):
-                            src = {}
-                            for kind, f_ in (("Bulk", bulk_f), ("Block", block_f)):
-                                if f_ is None:
-                                    continue
-                                try:
-                                    summ = D.summarize(D.read_deals(f_, f_.name))
-                                except Exception as e:
-                                    st.error(f"Could not read the {kind.lower()} deals file ({e})")
-                                    continue
-                                for _, d_ in summ.iterrows():
-                                    sym_ = d_["symbol"]
-                                    if kind == "Block":
-                                        val = d_["value"] / 1e7
-                                        if val >= 25:
-                                            src.setdefault(sym_, []).append(f"Block buy ₹{val:,.0f} Cr")
-                                    else:
-                                        try:
-                                            sh = float(yf.Ticker(sym_ + mk["suffix"]).fast_info["shares"])
-                                            pct = d_["qty"] / sh * 100
-                                        except Exception:
-                                            pct = None
-                                        if pct is not None and pct > 0.5:
-                                            src.setdefault(sym_, []).append(f"Bulk buy {pct:.2f}% of equity")
-                            if use_news:
-                                nb = st.session_state.get(f"buzz_{market}")
-                                if nb is None:
-                                    nb = run_buzz(3, [l_ for l_ in news_sources() if l_.startswith("Google")], "")
-                                    st.session_state[f"buzz_{market}"] = nb
-                                if not nb["agg"].empty:
-                                    for s_ in nb["agg"][nb["agg"]["order_win"]]["symbol"]:
-                                        src.setdefault(s_, []).append("Order-win headline")
-                            mt = metrics_rows(list(src))
-                            if len(mt):
-                                mt = mt[(mt["rvol21"] >= vol_x) & mt["above50"] & (mt["close"] >= pmin) & (mt["close"] <= pmax)]
-                            for _, r in mt.iterrows():
-                                ev = fund_eval(r["symbol"])
-                                if not mcap_ok(ev):
-                                    continue
-                                rows.append({"symbol": r["symbol"], "close": r["close"], "1D %": r["chg_1d"],
-                                             "Vol x 1M": r["rvol21"], "off high %": r["off_high"],
-                                             "order signal": "; ".join(src[r["symbol"]]),
-                                             "Mcap": None if ev["mcap_u"] is None else round(ev["mcap_u"])})
-                            results["Big orders + high volume"] = pd.DataFrame(rows)
+                            results["Big orders + high volume"] = strat_big_orders(
+                                bulk_f, block_f, use_news, vol_x, pmin, pmax, mcap_ok)
                         else:
-                            for s_ in [x.strip().upper().replace(mk["suffix"], "") for x in dem_text.replace(" ", ",").split(",") if x.strip()]:
-                                try:
-                                    dfd = get_history(s_ + mk["suffix"])
-                                    if len(dfd) < 70:
-                                        rows.append({"symbol": s_, "status": f"Only {len(dfd)} sessions of history"})
-                                        continue
-                                    sc = E.playbook_scan(dfd, mk["div"])
-                                    ev = fund_eval(s_)
-                                    if ev["mcap_u"] is not None and ev["mcap_u"] <= 500:
-                                        continue
-                                    stt, _ = E.playbook_verdict(sc, mk["min_to"], False, "Demerger / spin-off", risk_cap)
-                                    t_ = sc["today"]
-                                    rows.append({"symbol": s_, "sessions listed": len(dfd),
-                                                 "under 1 year": "✅" if len(dfd) < 252 else "❌",
-                                                 "close": round(sc["close"], 2), "Vol x 50D": round(t_["rvol"], 1),
-                                                 "CLV": round(t_["clv"], 2), "volume ok": "✅" if t_["rvol"] >= vol_x else "—",
-                                                 "Mcap": None if ev["mcap_u"] is None else round(ev["mcap_u"]),
-                                                 "status": stt})
-                                except Exception as e:
-                                    rows.append({"symbol": s_, "status": f"No data ({type(e).__name__})"})
-                            results["Demerger + volume"] = pd.DataFrame(rows)
+                            results["Demerger + volume"] = strat_demerger(dem_text, vol_x)
         else:
             dopts = st.multiselect("Defensive research", [
                 "Resilient leaders (RS line at a new high)", "Bases forming (watch list only)",
@@ -1314,6 +1400,91 @@ Market Capitalization > 200"""
                               {f"pbs_{market}": ", ".join(sorted(canslim))}))
     else:
         st.info("The Screener.in CANSLIM filter is India-only. For US stocks, tick the catalyst yourself in the table.")
+    st.subheader("Candidate pool: CANSLIM, PEAD, Big orders and Demerger in one place")
+    st.caption("Build the pool, then click a row to see its chart: candles, 50-day and 200-day averages, and volume in "
+               "green (up days) and red (down days).")
+    pool_key = f"pool::{market}"
+    with st.expander("Pool settings", expanded=pool_key not in st.session_state):
+        p1, p2, p3 = st.columns(3)
+        pcats = p1.multiselect("Catalysts", POOL_CATS, default=POOL_CATS, key=f"pool_cats_{market}")
+        p_rs = p2.slider("Min RS rating", 1, 99, 60, key=f"pool_rs_{market}")
+        p_vol = p3.number_input("Min volume vs 1-month average (x)", 1.0, 6.0, 1.5, 0.1, key=f"pool_vol_{market}")
+        q1, q2, q3 = st.columns(3)
+        p_cmin = q1.number_input(f"Min market cap ({cur} {mk['mcap_unit']})", 0.0, 1e9, 0.0, key=f"pool_cmin_{market}")
+        p_cmax = q2.number_input(f"Max market cap ({cur} {mk['mcap_unit']})", 0.0, 1e9, 1e9, key=f"pool_cmax_{market}")
+        p_fund = q3.slider("Stocks to check fundamentals for, per catalyst", 10, 60, 25, key=f"pool_fund_{market}")
+        p_bulk = p_block = None
+        p_news = True
+        p_dem = ""
+        if "Big orders" in pcats:
+            if market.startswith("India"):
+                p_bulk = st.file_uploader("Bulk deals file from NSE (CSV)", type=["csv", "xlsx"], key="pool_bulk")
+                p_block = st.file_uploader("Block deals file from NSE (CSV)", type=["csv", "xlsx"], key="pool_block")
+            p_news = st.checkbox("Include order-win headlines from the news scan", True, key="pool_news")
+        if "Demerger" in pcats:
+            p_dem = st.text_input("Demerged / spun-off symbols (comma separated)", "", key=f"pool_dem_{market}",
+                                  help="There is no free list of demergers, so enter the ones you know about.")
+    if st.button("Build the pool from all catalysts", type="primary", key="pool_build", disabled=not pcats):
+        pm_ = get_metrics()
+        if pm_ is not None:
+            with st.spinner("Running every catalyst and checking each stock (this can take a few minutes)..."):
+                tbl_ = build_pool(pm_, pcats, p_rs, p_vol, p_fund, p_cmin, p_cmax, p_bulk, p_block, p_news, p_dem, canslim)
+            st.session_state[pool_key] = dict(table=tbl_, when=dt.datetime.now().strftime("%d %b %H:%M"), state=mstate)
+            st.session_state[f"poolmap::{market}"] = (
+                {r["symbol"]: POOL_TO_CATALYST[r["Catalysts"].split(", ")[0]] for _, r in tbl_.iterrows()}
+                if len(tbl_) else {})
+    pool = st.session_state.get(pool_key)
+    if pool is not None:
+        pdf = pool["table"]
+        st.caption(f"Pool built {pool['when']} (market then: {pool['state']}). {len(pdf)} stocks. Stocks with more than one "
+                   "catalyst are listed first.")
+        if pdf.empty:
+            st.info("No stock passed any catalyst right now. In quiet markets that is normal.")
+        else:
+            f1, f2 = st.columns(2)
+            fcat = f1.multiselect("Show catalysts", POOL_CATS, default=POOL_CATS, key=f"pool_fcat_{market}")
+            fstat = f2.selectbox("Status filter", ["All", "Entry signals and setups only"], key=f"pool_fstat_{market}")
+            view = pdf[pdf["Catalysts"].apply(lambda s_: any(c_ in s_ for c_ in fcat))]
+            if fstat != "All":
+                view = view[view["Status"].str.startswith(("ENTRY", "TECHNICAL", "SETUP"))]
+            view = view.reset_index(drop=True)
+            ev_ = st.dataframe(view.drop(columns=["Evidence"]), on_select="rerun", selection_mode="single-row",
+                               key=f"pool_tbl_{market}", hide_index=True, width="stretch")
+            sel_rows = ev_.selection.rows if ev_ is not None else []
+            chosen = view.iloc[sel_rows[0]]["symbol"] if sel_rows and sel_rows[0] < len(view) else None
+            if chosen is None and len(view):
+                pick_ = st.selectbox("Or pick a stock to chart", [""] + view["symbol"].tolist(), key=f"pool_pick_{market}")
+                chosen = pick_ or None
+            if chosen:
+                r_ = view[view["symbol"] == chosen].iloc[0]
+                st.subheader(f"{chosen}: {r_['Catalysts']}")
+                st.write(f"**{r_['Status']}**  |  close {cur}{r_['Close']:,}  |  RS {r_['RS'] if pd.notna(r_['RS']) else 'n/a'}  |  "
+                         f"market cap {r_['Mcap'] if pd.notna(r_['Mcap']) else 'n/a'} {mk['mcap_unit']}")
+                try:
+                    dfc = get_history(chosen + mk["suffix"])
+                    fig_ = candle_chart(dfc.tail(300), f"{chosen}")
+                    if pd.notna(r_["Pivot"]):
+                        fig_.add_hline(y=r_["Pivot"], line_dash="dot", line_color="#6b7280", annotation_text="pivot",
+                                       row=1, col=1)
+                    st.plotly_chart(fig_, width="stretch", key=f"pool_chart_{market}_{chosen}")
+                    st.caption("Amber line: 50-day average. Blue line: 200-day average (needs 200 sessions of history). "
+                               "Volume bars: green on up days, red on down days.")
+                except Exception as e:
+                    st.warning(f"Could not load the chart for {chosen} ({e})")
+                for line_ in r_["Evidence"].split(" || "):
+                    st.markdown("- " + line_)
+                b1, b2, b3 = st.columns(3)
+                b1.button("Show the full entry and exit plan below", key=f"pool_plan_{chosen}",
+                          on_click=lambda s_=chosen: st.session_state.update({f"pbs_{market}": s_}))
+                b2.button("Add to watchlist", key=f"pool_wl_{chosen}", on_click=_add_wl, args=(chosen,))
+                if b3.button("Save this pool", key="pool_save"):
+                    ST.add_snapshot(db, "playbook-pool", market, dict(when=pool["when"], state=pool["state"]),
+                                    json.loads(pdf.to_json(orient="records")))
+                    db_save()
+                    st.toast("Pool saved (see Saved Data)")
+    st.markdown("---")
+    st.subheader("Detailed entry and exit plan")
+    poolmap = st.session_state.get(f"poolmap::{market}", {})
     txt = st.text_input("Stocks to analyze (comma or space separated)", mk["default_watch"], key=f"pbs_{market}")
     syms = []
     for t in txt.replace(",", " ").split():
@@ -1339,11 +1510,11 @@ Market Capitalization > 200"""
                 fres[x] = F.evaluate(fund_cached(x + mk["suffix"]), mk["min_mcap"], mk["mcap_div"])
         if len(syms) > 30:
             st.caption("Fundamentals were fetched for the first 30 symbols only.")
-    tbl0 = pd.DataFrame({"Symbol": syms, "Catalyst": ["CANSLIM" if (x in canslim or fres.get(x, {}).get("result") == "PASS") else "None" for x in syms],
+    tbl0 = pd.DataFrame({"Symbol": syms, "Catalyst": ["CANSLIM" if (x in canslim or fres.get(x, {}).get("result") == "PASS") else poolmap.get(x, "None") for x in syms],
                          "FII/DII up": [x in canslim for x in syms], "SME": False,
                          "Entry price": np.nan, "Entry date": pd.to_datetime(pd.Series([pd.NaT] * len(syms)))})
     ed = st.data_editor(
-        tbl0, hide_index=True, disabled=["Symbol"], key=f"pbed_{market}_{'|'.join(syms)}_{len(canslim)}_{sum(v['result'] == 'PASS' for v in fres.values())}",
+        tbl0, hide_index=True, disabled=["Symbol"], key=f"pbed_{market}_{'|'.join(syms)}_{len(poolmap)}_{len(canslim)}_{sum(v['result'] == 'PASS' for v in fres.values())}",
         column_config={
             "Catalyst": st.column_config.SelectboxColumn(
                 options=["None", "CANSLIM", "PEAD", "Demerger / spin-off", "Bulk / block deal"]),
