@@ -4,6 +4,8 @@ it tries Reddit's public JSON, which is often blocked from cloud servers."""
 import datetime as dt
 import html
 import re
+from email.utils import parsedate_to_datetime
+from urllib.parse import urljoin
 import xml.etree.ElementTree as ET
 from urllib.parse import quote
 
@@ -14,6 +16,23 @@ import requests
 from screener import norm
 
 UA = {"User-Agent": "Mozilla/5.0 (compatible; nse-market-lab/1.0)"}
+BROWSER_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+              "Accept-Language": "en-IN,en;q=0.9"}
+GROWW_URL = "https://groww.in/market-news/stocks"
+# Public publisher feeds. Addresses change now and then, so every feed fails on its own and is reported.
+RSS_FEEDS = {
+    "IN": {"Economic Times Markets": "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms",
+           "ET Stocks": "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms",
+           "Moneycontrol Top News": "https://www.moneycontrol.com/rss/MCtopnews.xml",
+           "Moneycontrol Buzzing Stocks": "https://www.moneycontrol.com/rss/buzzingstocks.xml",
+           "Moneycontrol Market Reports": "https://www.moneycontrol.com/rss/marketreports.xml",
+           "Mint Markets": "https://www.livemint.com/rss/markets",
+           "Business Standard Markets": "https://www.business-standard.com/rss/markets-106.rss",
+           "BusinessLine Markets": "https://www.thehindubusinessline.com/markets/stock-markets/feeder/default.rss"},
+    "US": {"CNBC Markets": "https://www.cnbc.com/id/10000664/device/rss/rss.html",
+           "Yahoo Finance": "https://finance.yahoo.com/news/rssindex",
+           "MarketWatch Top Stories": "https://feeds.content.dowjones.io/public/rss/mw_topstories",
+           "Seeking Alpha Market Currents": "https://seekingalpha.com/market_currents.xml"}}
 LOCALE = {"IN": ("en-IN", "IN", "IN:en"), "US": ("en-US", "US", "US:en")}
 POS = {"surge", "surges", "jump", "jumps", "rally", "rallies", "beat", "beats", "record", "wins", "bags", "secures",
        "upgrade", "upgrades", "gain", "gains", "soar", "soars", "strong", "growth", "profit", "bullish", "breakout",
@@ -43,6 +62,81 @@ def google_news(query, region="IN", days=3, limit=40):
         out.append(dict(kind="news", title=head or title, text=head or title, link=it.findtext("link") or "",
                         source=src or "news", score=0, time=it.findtext("pubDate") or ""))
     return out
+
+
+def _age_days(pub):
+    try:
+        t = parsedate_to_datetime(pub) if "," in pub or "GMT" in pub else dt.datetime.fromisoformat(pub.replace("Z", "+00:00"))
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=dt.timezone.utc)
+        return (dt.datetime.now(dt.timezone.utc) - t).total_seconds() / 86400
+    except Exception:
+        return None
+
+
+def rss_feed(url, name, days=3, limit=40):
+    r = requests.get(url, headers=BROWSER_UA, timeout=15)
+    r.raise_for_status()
+    root = ET.fromstring(r.content)
+    atom = "{http://www.w3.org/2005/Atom}"
+    out = []
+    for it in list(root.iter("item")) + list(root.iter(atom + "entry")):
+        title = html.unescape((it.findtext("title") or it.findtext(atom + "title") or "")).strip()
+        link = it.findtext("link") or ""
+        if not link:
+            le = it.find(atom + "link")
+            link = le.get("href", "") if le is not None else ""
+        pub = it.findtext("pubDate") or it.findtext(atom + "updated") or it.findtext(atom + "published") or ""
+        age = _age_days(pub) if pub else None
+        if title and (age is None or age <= days):
+            out.append(dict(kind="news", title=title, text=title, link=link.strip(), source=name, score=0, time=pub))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _groww_age_days(txt):
+    m = re.match(r"^(\d+)\s+(minute|hour|day|week|month)s?\s+ago$", txt.strip(), re.I)
+    if not m:
+        return None
+    n, unit = int(m.group(1)), m.group(2).lower()
+    return n * {"minute": 1 / 1440, "hour": 1 / 24, "day": 1, "week": 7, "month": 30}[unit]
+
+
+def parse_groww_html(page):
+    """Groww 'Stocks in news today': company name, summary ending 'Source: X', then '29 minutes ago'."""
+    from lxml import html as LH
+    tree = LH.fromstring(page)
+    links = {}
+    for a in tree.iter("a"):
+        href, txt = a.get("href", ""), (a.text_content() or "").strip()
+        if "/market-news" in href and txt:
+            links.setdefault(txt, href)
+    texts = [t.strip() for t in tree.itertext() if t and t.strip()]
+    items = []
+    for k, t in enumerate(texts):
+        m = re.match(r"^(.*\S)\s+Source:\s*(.+)$", t, re.S)
+        if m:
+            summary, src, j = m.group(1), m.group(2).strip(), k - 1
+        elif t.startswith("Source:") and k > 0:
+            summary, src, j = texts[k - 1], t[7:].strip(), k - 2
+        else:
+            continue
+        while j >= 0 and re.match(r"^[-+]?\d+(\.\d+)?%$", texts[j]):
+            j -= 1
+        company = texts[j] if j >= 0 else ""
+        when = next((texts[x] for x in (k + 1, k + 2) if x < len(texts) and re.search(r"\bago\b", texts[x])), "")
+        href = links.get(company, "")
+        items.append(dict(kind="news", title=summary[:220], text=f"{company}. {summary}", company=company,
+                          link=urljoin("https://groww.in", href) if href else GROWW_URL,
+                          source=f"Groww ({src})", score=0, time=when, age_days=_groww_age_days(when)))
+    return items
+
+
+def groww_news(limit=60):
+    r = requests.get(GROWW_URL, headers=BROWSER_UA, timeout=20)
+    r.raise_for_status()
+    return parse_groww_html(r.text)[:limit]
 
 
 def reddit_posts(subs, creds=None, limit=30):
@@ -121,9 +215,10 @@ def aggregate(items, universe, region="IN"):
     for it in items:
         s_ = sentiment(it["title"])
         order = is_order_win(it["title"])
-        for sym in find_mentions(it["text"], names, symbols, region):
-            r = rows.setdefault(sym, dict(symbol=sym, company=company.get(sym, ""), news=0, reddit=0,
-                                          reddit_score=0, sent=[], order_win=False, heads=[]))
+        found = find_mentions(it["text"], names, symbols, region) | set(it.get("symbols") or [])
+        for sym in found:
+            r = rows.setdefault(sym, dict(symbol=sym, company=company.get(sym) or it.get("company", ""), news=0,
+                                          reddit=0, reddit_score=0, sent=[], order_win=False, heads=[], srcs=set()))
             if it["kind"] == "news":
                 r["news"] += 1
             else:
@@ -132,9 +227,13 @@ def aggregate(items, universe, region="IN"):
             r["sent"].append(s_)
             r["order_win"] |= order
             r["heads"].append(it)
+            r["srcs"].add(str(it["source"]).split(" (")[0])
     if not rows:
         return pd.DataFrame()
     df = pd.DataFrame(rows.values())
-    df["buzz"] = df["news"] + 2 * df["reddit"]
+    df["in_index"] = df["symbol"].isin(symbols)
+    df["sources"] = df["srcs"].apply(len)
+    df["buzz"] = df["news"] + 2 * df["reddit"] + df["sources"]
     df["sentiment"] = df["sent"].apply(lambda x: round(float(np.mean(x)), 2))
-    return df.sort_values(["buzz", "reddit_score"], ascending=False).drop(columns="sent").reset_index(drop=True)
+    return (df.sort_values(["buzz", "reddit_score"], ascending=False)
+            .drop(columns=["sent", "srcs"]).reset_index(drop=True))

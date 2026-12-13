@@ -67,11 +67,25 @@ before 31-Mar-2026 is also untested against the website. The thresholds were fit
 approximation, not the website's exact formula.
 """
 REGION = {"India (NSE)": "IN", "US (NYSE / Nasdaq)": "US"}
-NEWS_QUERIES = {
-    "India (NSE)": ["Indian stock market today", "stocks to watch NSE", "Nifty stocks news", "bags order worth crore",
-                    "quarterly results profit jumps NSE", "bulk deal block deal NSE"],
-    "US (NYSE / Nasdaq)": ["stock market today", "stocks to watch", "earnings beat shares surge",
-                           "stocks making big moves", "contract awarded shares jump"]}
+NEWS_GROUPS = {
+    "IN": {"Google News: stocks and companies in the news": [
+               "stocks in news today India", "companies in news NSE BSE", "stocks to watch today India",
+               "bulk deal block deal NSE", "bags order worth crore", "quarterly results profit jumps NSE"],
+           "Google News: business India news": ["business India news", "Indian markets Nifty Sensex news",
+                                                "India corporate earnings news"]},
+    "US": {"Google News: stocks in the news": ["stocks in the news today", "stocks to watch", "earnings beat shares surge",
+                                               "stocks making big moves", "contract awarded shares jump"],
+           "Google News: business and markets": ["business news markets", "Wall Street stocks news"]}}
+PUBLISHER_LABEL = {"IN": "Publisher feeds (Economic Times, Moneycontrol, Mint, Business Standard, BusinessLine)",
+                   "US": "Publisher feeds (CNBC, Yahoo Finance, MarketWatch, Seeking Alpha)"}
+GROWW_LABEL = "Groww: stocks in news today"
+REDDIT_LABEL = "Reddit"
+TRADING_ONLY = {"Playbook"}
+NAV = [("Market Direction", ["Global Overview", "Market Direction", "Market Direction History"]),
+       ("Research (always open)", ["News & Buzz", "Research", "RS Leaders", "Industry Groups", "CANSLIM Screen",
+                                   "Base Patterns", "Watchlist", "Stock Checkup"]),
+       ("Trading (confirmed uptrend only)", ["Playbook", "Positions"]),
+       ("Data", ["Saved Data"])]
 SUBREDDITS = {"India (NSE)": ["IndianStockMarket", "IndiaInvestments", "IndianStreetBets", "DalalStreetTalks"],
               "US (NYSE / Nasdaq)": ["stocks", "investing", "wallstreetbets", "StockMarket"]}
 NIFTY500_URL = "https://niftyindices.com/IndexConstituent/ind_nifty500list.csv"
@@ -102,6 +116,35 @@ VOL_PROXY = {"^BSESN": "NIFTYBEES.NS", "^NSEI": "NIFTYBEES.NS", "^NSEBANK": "BAN
 def get_history(ticker, period="2y"):
     df = E.flatten(yf.download(ticker, period=period, auto_adjust=True, progress=False))
     return df.dropna(subset=["Close"])
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def four_state(ticker):
+    df = get_history(ticker, "5y")
+    vol = df["Volume"] if df["Volume"].tail(60).sum() > 0 else (
+        get_history(VOL_PROXY[ticker], "5y")["Volume"] if ticker in VOL_PROXY else None)
+    if vol is None:
+        return None
+    _, per, info = MH.market_condition_history(df, vol)
+    return dict(state=info["state"], since=per.iloc[-1]["start"], dist=info["dist_count"],
+                through=info["last_date"])
+
+
+def _safe_four_state(ticker):
+    try:
+        return four_state(ticker)
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def cached_feed(url, name, days):
+    return NF.rss_feed(url, name, days)
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def cached_groww():
+    return NF.groww_news()
 
 
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
@@ -182,9 +225,7 @@ market = st.sidebar.radio("Market", list(MARKETS), key="market",
                           on_change=lambda: st.session_state.update(page="Global Overview"))
 mk = MARKETS[market]
 cur, unit = mk["cur"], mk["unit"]
-page = st.sidebar.radio("Page", ["Global Overview", "Market Direction", "Market Condition History", "News & Buzz", "Research", "RS Leaders",
-                                 "Base Patterns", "Industry Groups", "CANSLIM Screen", "Playbook", "Positions",
-                                 "Watchlist", "Stock Checkup", "Saved Data"], key="page")
+nav_box = st.sidebar.container()
 st.sidebar.markdown("---")
 universe_name = (st.sidebar.selectbox("Universe to scan", mk["universes"])
                  if len(mk["universes"]) > 1 else mk["universes"][0])
@@ -197,6 +238,10 @@ pos_cap_pct = st.sidebar.slider("Max position (% of sleeve)", 5, 25, 20, help="P
 regime_rule = "playbook" if st.sidebar.selectbox(
     "Market regime rule", ["Playbook: above a rising 50-DMA", "Strict: also above the 200-DMA"]
 ).startswith("Playbook") else "strict"
+allow_pressure = st.sidebar.checkbox("Allow trading when the market is under pressure (half risk)", False,
+                                     help="Default: trade only in a confirmed uptrend")
+override_lock = st.sidebar.checkbox("Override: unlock trading in research mode (not recommended)", False,
+                                    help="Unlocks the Playbook with half risk when the market is not in a confirmed uptrend")
 capital = total_equity
 sleeve_cap = total_equity * sleeve_pct / 100
 deployable = sleeve_cap * (1 - buffer_pct / 100)
@@ -259,11 +304,66 @@ except Exception as e:
     st.error(f"Could not load {mk['bench_name']} data from Yahoo Finance: {e}")
     st.stop()
 
-colour = {"CONFIRMED UPTREND": "green", "UNDER PRESSURE": "orange"}.get(bench_reg["label"], "red")
-st.markdown(f"**Market regime ({mk['bench_name']}, {bench_reg['date']}):** :{colour}[{bench_reg['label']}] "
-            f"→ risk cap **{bench_reg['risk_pct']}%** per trade (50-DMA {'rising' if bench_reg['rising50'] else 'not rising'})")
-risk_cap = bench_reg["risk_pct"]
+try:
+    ms = four_state(mk["bench"])
+except Exception:
+    ms = None
+if ms:
+    mstate, mstate_since = ms["state"], ms["since"].strftime("%d-%b-%Y")
+    mstate_src = "four-state market direction rules (Market Direction History page)"
+else:
+    mstate = {"CONFIRMED UPTREND": MH.CONF, "UNDER PRESSURE": MH.PRESS}.get(mstate, MH.CORR)
+    mstate_since = "n/a"
+    mstate_src = "simple 50/200-DMA check, because no index volume was available for the four-state rules"
+
+
+def cap_for(state):
+    if state == MH.CONF:
+        return base_risk
+    if (state == MH.PRESS and allow_pressure) or override_lock:
+        return min(0.5, base_risk)
+    return 0.0
+
+
+trade_ok = mstate == MH.CONF or (mstate == MH.PRESS and allow_pressure)
+unlocked = trade_ok or override_lock
+risk_cap = cap_for(mstate)
 use_risk = min(base_risk, risk_cap)
+mode_txt = ("TRADING MODE" if trade_ok else
+            ("RESEARCH MODE, trading unlocked by your override (half risk)" if override_lock else
+             "RESEARCH MODE: no new trades, build your watch list"))
+st.markdown(f"**{mk['bench_name']}:** {MH.ICON[mstate]} :{ {MH.CONF: 'green', MH.PRESS: 'orange'}.get(mstate, 'red') }[{mstate}]"
+            f" since {mstate_since}  |  **{mode_txt}**  |  risk cap **{risk_cap}%**")
+st.caption(f"Status from the {mstate_src}.")
+
+
+def pbl(label):
+    return label if unlocked else "Save to watchlist for later"
+
+
+def go_page(p):
+    st.session_state["page"] = p
+
+
+with nav_box:
+    for title, pgs in NAV:
+        st.markdown(f"**{title.upper()}**")
+        for p_ in pgs:
+            locked = p_ in TRADING_ONLY and not unlocked
+            st.button(f"🔒 {p_}" if locked else p_, key=f"nav_{p_}", width="stretch", disabled=locked,
+                      type="primary" if st.session_state["page"] == p_ else "secondary",
+                      on_click=go_page, args=(p_,))
+        if title.startswith("Trading") and not unlocked:
+            st.caption("Playbook is locked. Positions stays open for exits and risk review only.")
+page = st.session_state["page"]
+if page in TRADING_ONLY and not unlocked:
+    st.header(f"{page} is locked")
+    st.error(f"{mk['bench_name']} is **{mstate}**, so new trades are switched off. Use this time to research and be ready.")
+    st.markdown("- **News & Buzz** and **Research**: find stocks in the news and build the watch list\n"
+                "- **RS Leaders**, **Industry Groups**, **CANSLIM Screen**, **Base Patterns**: spot leaders and bases that are forming\n"
+                "- **Watchlist**: keep the pivots and levels you want to act on when the market turns\n"
+                "- **Positions**: review stops and exits on anything you already hold")
+    st.stop()
 
 
 # ------------------------------ PAGES -------------------------------
@@ -300,10 +400,18 @@ def index_summary(name, ticker):
 
     def chg(n):
         return (c.iloc[-1] / c.iloc[-1 - n] - 1) * 100 if len(c) > n else np.nan
-    return dict(name=name, ticker=ticker, idx=idx, reg=reg, close=float(c.iloc[-1]),
+    return dict(name=name, ticker=ticker, idx=idx, reg=reg, ms=_safe_four_state(ticker), close=float(c.iloc[-1]),
                 d1=chg(1), m1=chg(21), m3=chg(63),
                 off_high=(1 - c.iloc[-1] / c.tail(252).max()) * 100,
                 ftd=E.follow_through(idx), no_vol=vol is None)
+
+
+def x_status(x):
+    ms_ = x.get("ms")
+    if ms_:
+        return ms_["state"], MH.ICON[ms_["state"]].split()[0], MH.COLOR[ms_["state"]], ms_["since"].strftime("%d-%b-%Y")
+    lab = x["reg"]["label"]
+    return lab, STATUS_ICON.get(lab, "🔴"), STATUS_COLOR.get(lab, "#dc2626"), None
 
 
 def sparkline(idx, colour):
@@ -325,25 +433,66 @@ def reddit_creds():
         return None
 
 
-def run_buzz(days, use_reddit, extra):
-    items, errors = [], []
-    for q in NEWS_QUERIES[market] + ([extra] if extra else []):
+def news_sources():
+    reg = REGION[market]
+    return list(NEWS_GROUPS[reg]) + [PUBLISHER_LABEL[reg]] + ([GROWW_LABEL] if reg == "IN" else []) + [REDDIT_LABEL]
+
+
+def run_buzz(days, chosen, extra="", resolve_other=False):
+    reg = REGION[market]
+    items, status = [], []
+
+    def add(label, got=None, note=None):
+        status.append(dict(source=label, items=len(got) if got else 0, note=note or "ok"))
+        if got:
+            items.extend(got)
+    for label, queries in NEWS_GROUPS[reg].items():
+        if label in chosen:
+            got, errs = [], []
+            for q in queries:
+                try:
+                    got += NF.google_news(q, reg, days)
+                except Exception as e:
+                    errs.append(f"'{q}': {type(e).__name__}")
+            add(label, got, "; ".join(errs[:2]) if errs else None)
+    if extra:
         try:
-            items += NF.google_news(q, REGION[market], days)
+            add("Google News: extra search", NF.google_news(extra, reg, days))
         except Exception as e:
-            errors.append(f"News '{q}': {e}")
-    if use_reddit:
+            add("Google News: extra search", None, type(e).__name__)
+    if PUBLISHER_LABEL[reg] in chosen:
+        for name, url in NF.RSS_FEEDS[reg].items():
+            try:
+                add(name, cached_feed(url, name, days))
+            except Exception as e:
+                add(name, None, f"{type(e).__name__}: {str(e)[:70]}")
+    groww_items = []
+    if reg == "IN" and GROWW_LABEL in chosen:
+        try:
+            groww_items = [x for x in cached_groww() if x.get("age_days") is None or x["age_days"] <= days]
+            add(GROWW_LABEL, groww_items, None if groww_items else "page read, but no items found (its layout may have changed)")
+        except Exception as e:
+            add(GROWW_LABEL, None, f"{type(e).__name__}: {str(e)[:70]}")
+    if REDDIT_LABEL in chosen:
         posts, errs = NF.reddit_posts(SUBREDDITS[market], reddit_creds())
-        items += posts
-        errors += errs
+        add(REDDIT_LABEL, posts, "; ".join(errs[:2]) if errs else None)
     try:
         uni = st.session_state.get("uploaded_universe")
         uni = uni if (uni is not None and "Company" in uni) else fetch_universe(universe_name)
     except Exception as e:
         uni = None
-        errors.append(f"Could not load the company list for name matching ({e})")
-    agg = NF.aggregate(items, uni, REGION[market])
-    return dict(n_items=len(items), errors=errors, agg=agg, when=dt.datetime.now().strftime("%d %b %H:%M"))
+        status.append(dict(source="Company list", items=0, note=f"could not load for name matching ({e})"))
+    if groww_items and uni is not None:
+        lut, looked = NF.build_names(uni), 0
+        for it in groww_items:
+            sym = lut.get(NF.norm(it.get("company", "")))
+            if not sym and resolve_other and looked < 30:
+                looked += 1
+                sym = name_search(it["company"])
+            if sym:
+                it["symbols"] = [sym]
+    agg = NF.aggregate(items, uni, reg)
+    return dict(n_items=len(items), status=pd.DataFrame(status), agg=agg, when=dt.datetime.now().strftime("%d %b %H:%M"))
 
 
 def fund_eval(sym):
@@ -398,7 +547,13 @@ def quick_row(sym):
 
 
 def send_to_playbook(syms):
-    st.session_state.update({f"pbs_{market}": ", ".join(syms), "page": "Playbook"})
+    if unlocked:
+        st.session_state.update({f"pbs_{market}": ", ".join(syms), "page": "Playbook"})
+    else:
+        for s_ in syms:
+            ST.add_watch(db, market, s_)
+        db_save()
+        st.session_state["page"] = "Watchlist"
 
 
 def show_results(df, key):
@@ -410,7 +565,7 @@ def show_results(df, key):
         n = sum(ST.add_watch(db, market, s) for s in pick)
         db_save()
         st.toast(f"Added {n} to the watchlist")
-    st.button("Analyze these in the Playbook", key=f"pb_{key}", on_click=send_to_playbook, args=(syms[:20],))
+    st.button(pbl("Analyze these in the Playbook"), key=f"pb_{key}", on_click=send_to_playbook, args=(syms[:20],))
 
 
 def render_index_cards(mkname, sums):
@@ -418,11 +573,12 @@ def render_index_cards(mkname, sums):
     for col, x in zip(cols, sums):
         reg = x["reg"]
         with col:
-            st.markdown(f"#### {STATUS_ICON.get(reg['label'], '🔴')} {x['name']}")
+            lab_, icon_, colr_, since_ = x_status(x)
+            st.markdown(f"#### {icon_} {x['name']}")
             st.metric("Close", f"{x['close']:,.0f}", f"{x['d1']:+.2f}% today")
-            st.plotly_chart(sparkline(x["idx"], STATUS_COLOR.get(reg["label"], "#dc2626")),
+            st.plotly_chart(sparkline(x["idx"], colr_),
                             width="stretch", key=f"spark_{mkname}_{x['ticker']}")
-            st.caption(f"**{reg['label']}**")
+            st.caption(f"**{lab_}**" + (f" since {since_}" if since_ else ""))
             st.caption(f"50 SMA {reg['sma50']:,.0f} ({'above' if reg['above50'] else 'below'}"
                        f"{', rising' if reg.get('rising50') else ', not rising'}) | "
                        f"200 SMA {reg['sma200']:,.0f} ({'above' if reg['above200'] else 'below'})")
@@ -430,13 +586,13 @@ def render_index_cards(mkname, sums):
             st.caption(f"Distribution days (25): {dd if dd is not None else 'n/a'}")
             st.caption(f"Follow-through: {x['ftd']}")
     tbl = pd.DataFrame([{
-        "Index": x["name"], "Status": f"{STATUS_ICON.get(x['reg']['label'], '🔴')} {x['reg']['label']}",
+        "Index": x["name"], "Status": f"{x_status(x)[1]} {x_status(x)[0]}" + (f" (since {x_status(x)[3]})" if x_status(x)[3] else ""),
         "Close": round(x["close"], 1), "1D %": round(x["d1"], 2), "1M %": round(x["m1"], 1),
         "3M %": round(x["m3"], 1), "Off 52-wk high %": round(x["off_high"], 1),
         "vs 50 SMA": "Above" if x["reg"]["above50"] else "Below",
         "vs 200 SMA": "Above" if x["reg"]["above200"] else "Below",
         "Dist. days (25)": x["reg"]["dist_count"] if x["reg"]["dist_count"] is not None else "n/a",
-        "Risk cap %": x["reg"]["risk_pct"]} for x in sums])
+        "Risk cap %": cap_for(x_status(x)[0])} for x in sums])
     st.dataframe(tbl, width="stretch", hide_index=True)
 
 
@@ -455,12 +611,12 @@ if page == "Global Overview":
     for mkname, ss in allsums.items():
         b = next((x for x in ss if x["ticker"] == MARKETS[mkname]["bench"]), None)
         if b:
-            parts.append(f"**{mkname.split(' (')[0]}** ({MARKETS[mkname]['bench_name']}): "
-                         f"{STATUS_ICON.get(b['reg']['label'], '🔴')} {b['reg']['label']}, risk cap {b['reg']['risk_pct']}%")
+            lab_, icon_, _, since_ = x_status(b)
+            parts.append(f"**{mkname.split(' (')[0]}** ({MARKETS[mkname]['bench_name']}): {icon_} {lab_}"
+                         f" - {'TRADING MODE' if lab_ == MH.CONF or (lab_ == MH.PRESS and allow_pressure) else 'RESEARCH MODE'}")
     st.markdown("  |  ".join(parts))
-    st.caption("Regime rule: " + ("benchmark above a rising 50-DMA with fewer than 4 distribution days."
-                                  if regime_rule == "playbook" else
-                                  "benchmark above its 50 and 200-DMA, 50-DMA rising, fewer than 4 distribution days."))
+    st.caption("Status uses the four-state market direction rules (see Market Direction History). New trades are allowed "
+               "only in a confirmed uptrend; in any other state the app is in research mode.")
     for mkname, ss in allsums.items():
         if ss:
             st.subheader("🇮🇳 India (NSE / BSE)" if mkname.startswith("India") else "🇺🇸 United States (NYSE / Nasdaq)")
@@ -496,7 +652,7 @@ elif page == "Market Direction":
     try:
         _ms, _mp, _mi = MH.market_condition_history(idx, vol["Volume"] if vol is not None else None)
         st.caption(f"Four-state condition: {MH.ICON[_mp.iloc[-1]['state']]} **{_mp.iloc[-1]['state']}** since "
-                   f"{_mp.iloc[-1]['start'].strftime('%d-%b-%Y')} (full table on the Market Condition History page)")
+                   f"{_mp.iloc[-1]['start'].strftime('%d-%b-%Y')} (full table on the Market Direction History page)")
     except Exception:
         pass
     with st.expander("Notes: why market direction matters and how to act on it", expanded=False):
@@ -512,7 +668,7 @@ general market. Trade in the direction of the trend, and be most selective when 
 | 🔴 Correction | Most stocks follow the index lower | Avoid new buys, sell weak holdings and cut losses at 7-8%, raise cash, and use the time to build a watch list of strong stocks for the next uptrend |
 
 **Signals tracked:** distribution days (heavy selling) and follow-through days (a strong rally on rising volume that confirms a
-new uptrend). The exact rules and thresholds are on the Market Condition History page. Watch the major indexes, especially the
+new uptrend). The exact rules and thresholds are on the Market Direction History page. Watch the major indexes, especially the
 Nifty 50 for India and the Nasdaq and S&P 500 for the US.
 """)
     if vol is None:
@@ -613,8 +769,8 @@ elif page == "Industry Groups":
                          [["symbol", "close", "rs_rating", "acc_dist", "ret_3m", "off_high", "pattern"]],
                          width="stretch", hide_index=True)
 
-elif page == "Market Condition History":
-    st.header(f"Market Condition History: {market}")
+elif page == "Market Direction History":
+    st.header(f"Market Direction History: {market}")
     st.caption("Four-state history (confirmed uptrend, uptrend under pressure, rally attempt, correction) rebuilt from index "
                "prices and volume, in the same layout as MarketSmith India's Market Condition History so you can compare.")
     mc1, mc2 = st.columns(2)
@@ -705,26 +861,31 @@ elif page == "News & Buzz":
     st.header(f"News & Buzz: {market}")
     st.caption("Scans Google News and Reddit, then picks out which index stocks are being talked about. Use it to "
                "generate ideas: buzz is often late and crowded, and the sentiment score is a crude word count.")
-    o1, o2, o3 = st.columns(3)
+    o1, o2 = st.columns(2)
     days = o1.slider("News window (days)", 1, 7, 3)
-    use_reddit = o2.checkbox("Include Reddit", True)
-    extra = o3.text_input("Extra search (optional)", placeholder="e.g. defence stocks order")
-    if st.button("Scan news and Reddit", type="primary"):
+    extra = o2.text_input("Extra search (optional)", placeholder="e.g. defence stocks order")
+    srcs = news_sources()
+    chosen = st.multiselect("Sources", srcs, default=[x for x in srcs if x != REDDIT_LABEL] + (
+        [REDDIT_LABEL] if reddit_creds() else []),
+        help="Reddit is off by default until you add API credentials (REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET).")
+    resolve_other = st.checkbox("Look up NSE symbols for companies outside the index (Groww items; slower)", True) \
+        if market.startswith("India") else False
+    if st.button("Scan news", type="primary", disabled=not chosen):
         with st.spinner("Reading headlines and posts..."):
-            st.session_state[f"buzz_{market}"] = run_buzz(days, use_reddit, extra)
+            st.session_state[f"buzz_{market}"] = run_buzz(days, chosen, extra, resolve_other)
     buzz = st.session_state.get(f"buzz_{market}")
     if buzz is None:
         st.info("Press the button to run a scan. Reddit usually needs free API credentials (REDDIT_CLIENT_ID and "
                 "REDDIT_CLIENT_SECRET in the app's secrets); without them it may be blocked.")
     else:
         st.caption(f"Scanned {buzz['n_items']} headlines and posts at {buzz['when']}.")
-        for e_ in buzz["errors"][:6]:
-            st.warning(e_)
+        with st.expander("Source status", expanded=bool((buzz["status"]["note"] != "ok").any())):
+            st.dataframe(buzz["status"], width="stretch", hide_index=True)
         agg = buzz["agg"]
         if agg.empty:
             st.info("No index stocks were recognised in the results.")
         else:
-            st.dataframe(agg[["symbol", "company", "news", "reddit", "reddit_score", "sentiment", "order_win", "buzz"]]
+            st.dataframe(agg[["symbol", "company", "in_index", "news", "sources", "reddit", "reddit_score", "sentiment", "order_win", "buzz"]]
                          .head(40), width="stretch", hide_index=True)
             top = agg["symbol"].head(15).tolist()
             pick = st.multiselect("Research these stocks", top, default=top[:5])
@@ -743,7 +904,7 @@ elif page == "News & Buzz":
                     n = sum(ST.add_watch(db, market, s) for s in pick)
                     db_save()
                     st.toast(f"Added {n} to the watchlist")
-                b2.button("Analyze in the Playbook", key="nb_pb", on_click=send_to_playbook, args=(pick,))
+                b2.button(pbl("Analyze in the Playbook"), key="nb_pb", on_click=send_to_playbook, args=(pick,))
                 if b3.button("Save this scan", key="nb_save"):
                     ST.add_snapshot(db, "news", market, dict(when=buzz["when"], items=buzz["n_items"]),
                                     json.loads(agg.drop(columns="heads").head(40).to_json(orient="records")))
@@ -752,11 +913,11 @@ elif page == "News & Buzz":
 
 elif page == "Research":
     st.header(f"Research: {market}")
-    confirmed = bench_reg["label"] == "CONFIRMED UPTREND"
+    confirmed = unlocked
     if confirmed:
         st.success(f"{mk['bench_name']} is in a CONFIRMED UPTREND (risk cap {risk_cap}%). Breakout strategies are on.")
     else:
-        st.warning(f"{mk['bench_name']} is **{bench_reg['label']}** (risk cap {risk_cap}%). Breakout strategies are "
+        st.warning(f"{mk['bench_name']} is **{mstate}** (risk cap {risk_cap}%). Breakout strategies are "
                    "switched off. Use the defensive research below: build watch lists, hold more cash, keep adding to "
                    "the long-term core.")
     force = False if confirmed else st.checkbox("Show the uptrend strategies anyway (not recommended)", False)
@@ -866,7 +1027,7 @@ elif page == "Research":
                             if use_news:
                                 nb = st.session_state.get(f"buzz_{market}")
                                 if nb is None:
-                                    nb = run_buzz(3, False, "")
+                                    nb = run_buzz(3, [l_ for l_ in news_sources() if l_.startswith("Google")], "")
                                     st.session_state[f"buzz_{market}"] = nb
                                 if not nb["agg"].empty:
                                     for s_ in nb["agg"][nb["agg"]["order_win"]]["symbol"]:
@@ -945,7 +1106,7 @@ elif page == "Research":
         rkey = f"research::{market}"
         if run:
             st.session_state[rkey] = dict(results=results, when=dt.datetime.now().strftime("%d %b %H:%M"),
-                                          regime=bench_reg["label"])
+                                          regime=mstate)
         saved_r = st.session_state.get(rkey)
         if saved_r:
             st.caption(f"Results from {saved_r['when']} (market regime then: {saved_r['regime']}).")
@@ -988,7 +1149,7 @@ elif page == "Watchlist":
             ST.remove_watch(db, market, ed[ed["Remove"]]["Symbol"].tolist())
             db_save()
             st.rerun()
-        c2.button("Analyze all in the Playbook", on_click=send_to_playbook, args=([w["symbol"] for w in items][:20],))
+        c2.button(pbl("Analyze all in the Playbook"), on_click=send_to_playbook, args=([w["symbol"] for w in items][:20],))
     st.subheader("Recently viewed")
     rec = [r["symbol"] for r in db["recent"] if r["market"] == market]
     if rec:
@@ -1092,7 +1253,7 @@ elif page == "CANSLIM Screen":
             st.download_button("Download CSV", res.to_csv(index=False), "canslim_screen.csv")
             send = passed + partial
             if send:
-                st.button("Analyze passes and partials in the Playbook", key="cs_send",
+                st.button(pbl("Analyze passes and partials in the Playbook"), key="cs_send",
                           on_click=lambda: st.session_state.update(
                               {f"pbs_{market}": ", ".join(send), "page": "Playbook"}))
             st.caption("Tests: EPS > prior-year quarter x1.25, sales > x1.20, net profit above the previous quarter, "
@@ -1148,7 +1309,7 @@ Market Capitalization > 200"""
                 canslim.add(S.clean_symbol(t))
             if canslim:
                 st.write(f"**{len(canslim)} CANSLIM stocks:** " + ", ".join(sorted(canslim)))
-                st.button("Analyze these in the Playbook", key="scr_use",
+                st.button(pbl("Analyze these in the Playbook"), key="scr_use",
                           on_click=lambda: st.session_state.update(
                               {f"pbs_{market}": ", ".join(sorted(canslim))}))
     else:
@@ -1277,7 +1438,7 @@ Market Capitalization > 200"""
                  f"{mark(True) if (in_l or r['FII/DII up']) else '—'} FII/DII holding rising "
                  f"({'ticked' if r['FII/DII up'] else 'tick it in the table once checked'}); {mark(ad_ok)} {ad_txt}"],
                 ["M", "Market direction supports buying",
-                 f"{mark(risk_cap > 0)} {bench_reg['label']} (risk cap {risk_cap}%)"]],
+                 f"{mark(risk_cap > 0)} {mstate} (risk cap {risk_cap}%)"]],
                 columns=["", "Test", "Status"])
             st.dataframe(cl, width="stretch", hide_index=True)
 
@@ -1332,6 +1493,8 @@ Market Capitalization > 200"""
 
 elif page == "Positions":
     st.header(f"Positions & Allocation: {market}")
+    if not unlocked:
+        st.warning(f"Research mode ({mstate}): no new trades. Use this page to review stops and exits on what you already hold.")
     st.caption("Enter what you hold, one row per stock, with each tranche fill. Everything is checked against the "
                "playbook: position caps, risk per trade, the cash buffer and the 4-layer exit rules. Streamlit Cloud "
                "does not keep files, so download your positions CSV and reload it next time.")
