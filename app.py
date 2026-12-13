@@ -10,10 +10,49 @@ from plotly.subplots import make_subplots
 import engine as E
 import screener as S
 import fundamentals as F
+import datetime as dt
+import json
+import deals as D
+import newsfeed as NF
+import store as ST
 
 st.set_page_config(page_title="NSE & US Market Lab", page_icon="📈", layout="wide")
 
+# ---- optional password gate (set APP_PASSWORD in Streamlit secrets) and saved data ----
+try:
+    _pw = st.secrets["APP_PASSWORD"]
+except Exception:
+    _pw = None
+if _pw and not st.session_state.get("authed"):
+    _entered = st.text_input("Password", type="password")
+    if _entered == _pw:
+        st.session_state["authed"] = True
+        st.rerun()
+    if _entered:
+        st.error("Wrong password")
+    st.stop()
+if "db" not in st.session_state:
+    st.session_state["db"] = ST.load()
+db = st.session_state["db"]
+
+
+def db_save():
+    ST.save(db)
+
+
+def _add_wl(sym):
+    if ST.add_watch(db, market, sym):
+        db_save()
+
 UA = {"User-Agent": "Mozilla/5.0"}
+REGION = {"India (NSE)": "IN", "US (NYSE / Nasdaq)": "US"}
+NEWS_QUERIES = {
+    "India (NSE)": ["Indian stock market today", "stocks to watch NSE", "Nifty stocks news", "bags order worth crore",
+                    "quarterly results profit jumps NSE", "bulk deal block deal NSE"],
+    "US (NYSE / Nasdaq)": ["stock market today", "stocks to watch", "earnings beat shares surge",
+                           "stocks making big moves", "contract awarded shares jump"]}
+SUBREDDITS = {"India (NSE)": ["IndianStockMarket", "IndiaInvestments", "IndianStreetBets", "DalalStreetTalks"],
+              "US (NYSE / Nasdaq)": ["stocks", "investing", "wallstreetbets", "StockMarket"]}
 NIFTY500_URL = "https://niftyindices.com/IndexConstituent/ind_nifty500list.csv"
 SP500_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
 NDX_URL = "https://en.wikipedia.org/wiki/Nasdaq-100"
@@ -22,7 +61,7 @@ MARKETS = {
     "India (NSE)": dict(
         bench="^NSEI", bench_name="Nifty 50", suffix=".NS", cur="₹", unit="Cr", div=1e7,
         min_to=5.0, min_mcap=200.0, mcap_div=1e7, mcap_unit="Cr", capital=1_000_000, cap_step=50_000, cap_min=10_000,
-        indices={"Nifty 50": "^NSEI", "Nifty Bank": "^NSEBANK", "Nifty 500": "^CRSLDX"},
+        indices={"Nifty 50": "^NSEI", "BSE Sensex": "^BSESN", "Nifty Bank": "^NSEBANK", "Nifty 500": "^CRSLDX"},
         universes=["Nifty 500"], default_symbol="RELIANCE",
         default_watch="ASKAUTOLTD, AMIC, TEAMTECH, DPEL"),
     "US (NYSE / Nasdaq)": dict(
@@ -33,7 +72,7 @@ MARKETS = {
         universes=["S&P 500", "Nasdaq-100", "S&P 500 + Nasdaq-100"], default_symbol="AAPL", default_watch="AAPL, NVDA, MSFT"),
 }
 # Yahoo often has no (or unreliable) index volume; fall back to a tracking ETF
-VOL_PROXY = {"^NSEI": "NIFTYBEES.NS", "^NSEBANK": "BANKBEES.NS",
+VOL_PROXY = {"^BSESN": "NIFTYBEES.NS", "^NSEI": "NIFTYBEES.NS", "^NSEBANK": "BANKBEES.NS",
              "^GSPC": "SPY", "^IXIC": "QQQ", "^DJI": "DIA"}
 
 
@@ -117,18 +156,32 @@ def build_dataset(symbols: tuple, industries: tuple, suffix: str, bench: str, di
 # ----------------------------- SIDEBAR ------------------------------
 st.sidebar.title("📈 Market Lab")
 if "page" not in st.session_state:
-    st.session_state["page"] = "Overview"
+    st.session_state["page"] = "Global Overview"
 market = st.sidebar.radio("Market", list(MARKETS), key="market",
-                          on_change=lambda: st.session_state.update(page="Overview"))
+                          on_change=lambda: st.session_state.update(page="Global Overview"))
 mk = MARKETS[market]
 cur, unit = mk["cur"], mk["unit"]
-page = st.sidebar.radio("Page", ["Overview", "Market Direction", "RS Leaders", "Base Patterns",
-                                 "Industry Groups", "CANSLIM Screen", "Playbook", "Stock Checkup"], key="page")
+page = st.sidebar.radio("Page", ["Global Overview", "Market Direction", "News & Buzz", "Research", "RS Leaders",
+                                 "Base Patterns", "Industry Groups", "CANSLIM Screen", "Playbook", "Positions",
+                                 "Watchlist", "Stock Checkup", "Saved Data"], key="page")
 st.sidebar.markdown("---")
 universe_name = (st.sidebar.selectbox("Universe to scan", mk["universes"])
                  if len(mk["universes"]) > 1 else mk["universes"][0])
-capital = st.sidebar.number_input(f"Trading capital ({cur})", mk["cap_min"], 1_000_000_000,
-                                  mk["capital"], step=mk["cap_step"], key=f"cap_{market}")
+total_equity = st.sidebar.number_input(
+    f"Total portfolio equity ({cur})", mk["cap_min"], 10_000_000_000, mk["capital"], step=mk["cap_step"],
+    key=f"cap_{market}", help="Core plus active sleeve. Risk per trade is measured on this figure.")
+sleeve_pct = st.sidebar.slider("Active sleeve (% of equity)", 10, 60, 35, 5, help="Playbook: 30-40%")
+buffer_pct = st.sidebar.slider("Cash buffer inside the sleeve (%)", 0, 50, 30, 5, help="Playbook: 25-35%")
+pos_cap_pct = st.sidebar.slider("Max position (% of sleeve)", 5, 25, 20, help="Playbook: 15-20%; SME stocks are capped at 5%")
+regime_rule = "playbook" if st.sidebar.selectbox(
+    "Market regime rule", ["Playbook: above a rising 50-DMA", "Strict: also above the 200-DMA"]
+).startswith("Playbook") else "strict"
+capital = total_equity
+sleeve_cap = total_equity * sleeve_pct / 100
+deployable = sleeve_cap * (1 - buffer_pct / 100)
+pos_value_cap = sleeve_cap * pos_cap_pct / 100
+st.sidebar.caption(f"Core {cur}{total_equity - sleeve_cap:,.0f} | sleeve {cur}{sleeve_cap:,.0f} | "
+                   f"deployable {cur}{deployable:,.0f}")
 base_risk = st.sidebar.slider("Risk per trade (%)", 0.25, 2.0, 1.0, 0.25)
 max_stop = st.sidebar.slider("Max stop-loss (%)", 3.0, 12.0, 7.5, 0.5)
 scan_size = st.sidebar.slider("Stocks to scan", 100, 500, 500, 50, help="Lower = faster first load")
@@ -176,7 +229,7 @@ def index_regime(ticker):
     idx = get_history(ticker)
     vol = idx if idx["Volume"].tail(60).sum() > 0 else (
         get_history(VOL_PROXY[ticker]) if ticker in VOL_PROXY else None)
-    return idx, vol, E.regime(idx, vol, base_risk)
+    return idx, vol, E.regime(idx, vol, base_risk, regime_rule)
 
 
 try:
@@ -187,7 +240,7 @@ except Exception as e:
 
 colour = {"CONFIRMED UPTREND": "green", "UNDER PRESSURE": "orange"}.get(bench_reg["label"], "red")
 st.markdown(f"**Market regime ({mk['bench_name']}, {bench_reg['date']}):** :{colour}[{bench_reg['label']}] "
-            f"→ risk cap **{bench_reg['risk_pct']}%** per trade")
+            f"→ risk cap **{bench_reg['risk_pct']}%** per trade (50-DMA {'rising' if bench_reg['rising50'] else 'not rising'})")
 risk_cap = bench_reg["risk_pct"]
 use_risk = min(base_risk, risk_cap)
 
@@ -243,58 +296,164 @@ def sparkline(idx, colour):
     return fig
 
 
-if page == "Overview":
-    st.header(f"Market Overview: {market}")
-    sums = []
-    for nm, tk in mk["indices"].items():
-        try:
-            sums.append(index_summary(nm, tk))
-        except Exception as e:
-            st.warning(f"Could not load {nm} ({tk}): {e}")
-    if sums:
-        up_n = sum(x["reg"]["label"] == "CONFIRMED UPTREND" for x in sums)
-        down_n = sum(x["reg"]["label"].startswith("DOWNTREND") for x in sums)
-        st.markdown(f"**{up_n} of {len(sums)} indices in confirmed uptrend, {down_n} in downtrend.** "
-                    f"Trading risk cap follows {mk['bench_name']}: **{risk_cap}%**.")
-        cols = st.columns(len(sums))
-        for col, x in zip(cols, sums):
-            reg = x["reg"]
-            with col:
-                st.markdown(f"#### {STATUS_ICON.get(reg['label'], '🔴')} {x['name']}")
-                st.metric("Close", f"{x['close']:,.0f}", f"{x['d1']:+.2f}% today")
-                st.plotly_chart(sparkline(x["idx"], STATUS_COLOR.get(reg["label"], "#dc2626")),
-                                width="stretch", key=f"spark_{market}_{x['ticker']}")
-                st.caption(f"**{reg['label']}**")
-                st.caption(f"50 SMA {reg['sma50']:,.0f} ({'above' if reg['above50'] else 'below'}) | "
-                           f"200 SMA {reg['sma200']:,.0f} ({'above' if reg['above200'] else 'below'})")
-                dd = reg["dist_count"]
-                st.caption(f"Distribution days (25): {dd if dd is not None else 'n/a'}")
-                st.caption(f"Follow-through: {x['ftd']}")
-        tbl = pd.DataFrame([{
-            "Index": x["name"], "Status": f"{STATUS_ICON.get(x['reg']['label'], '🔴')} {x['reg']['label']}",
-            "Close": round(x["close"], 1), "1D %": round(x["d1"], 2), "1M %": round(x["m1"], 1),
-            "3M %": round(x["m3"], 1), "Off 52-wk high %": round(x["off_high"], 1),
-            "vs 50 SMA": "Above" if x["reg"]["above50"] else "Below",
-            "vs 200 SMA": "Above" if x["reg"]["above200"] else "Below",
-            "Dist. days (25)": x["reg"]["dist_count"] if x["reg"]["dist_count"] is not None else "n/a",
-            "Risk cap %": x["reg"]["risk_pct"], "Follow-through": x["ftd"]} for x in sums])
-        st.subheader("All indices at a glance")
-        st.dataframe(tbl, width="stretch", hide_index=True)
-        if any(x["no_vol"] for x in sums):
-            st.caption("Some indices have no usable volume on Yahoo, so distribution days show n/a for them.")
-        st.caption("Distribution days use index volume, or a tracking ETF (e.g. SPY, QQQ, DIA, NIFTYBEES) when Yahoo "
-                   "has none. Open 'Market Direction' for full charts and the follow-through detail.")
+# ---------------------- shared helpers for research pages ----------------------
+def reddit_creds():
+    try:
+        return dict(id=st.secrets["REDDIT_CLIENT_ID"], secret=st.secrets["REDDIT_CLIENT_SECRET"])
+    except Exception:
+        return None
 
-        st.subheader(f"Breadth ({universe_name} scan)")
-        m = st.session_state.get(MKEY)
-        if m is None and st.button("Load breadth data (scans the universe)", key="ov_breadth"):
-            m = get_metrics()
-        if m is not None:
-            b1, b2, b3, b4 = st.columns(4)
-            b1.metric("Above 50 DMA", f"{m['above50'].mean()*100:.0f}%")
-            b2.metric("Above 200 DMA", f"{m['above200'].mean()*100:.0f}%")
-            b3.metric("52-wk highs", int(m["new_high"].sum()))
-            b4.metric("52-wk lows", int(m["new_low"].sum()))
+
+def run_buzz(days, use_reddit, extra):
+    items, errors = [], []
+    for q in NEWS_QUERIES[market] + ([extra] if extra else []):
+        try:
+            items += NF.google_news(q, REGION[market], days)
+        except Exception as e:
+            errors.append(f"News '{q}': {e}")
+    if use_reddit:
+        posts, errs = NF.reddit_posts(SUBREDDITS[market], reddit_creds())
+        items += posts
+        errors += errs
+    try:
+        uni = st.session_state.get("uploaded_universe")
+        uni = uni if (uni is not None and "Company" in uni) else fetch_universe(universe_name)
+    except Exception as e:
+        uni = None
+        errors.append(f"Could not load the company list for name matching ({e})")
+    agg = NF.aggregate(items, uni, REGION[market])
+    return dict(n_items=len(items), errors=errors, agg=agg, when=dt.datetime.now().strftime("%d %b %H:%M"))
+
+
+def fund_eval(sym):
+    return F.evaluate(fund_cached(sym + mk["suffix"]), mk["min_mcap"], mk["mcap_div"])
+
+
+def metrics_rows(symbols):
+    mm = st.session_state.get(MKEY)
+    bench = get_history(mk["bench"])["Close"]
+    rows = []
+    for s in symbols:
+        if mm is not None and s in set(mm["symbol"]):
+            rows.append(mm[mm["symbol"] == s].iloc[0].to_dict())
+            continue
+        try:
+            r = E.analyze(s, get_history(s + mk["suffix"]), bench, mk["div"])
+            if r:
+                r["industry"] = "-"
+                rows.append(r)
+        except Exception:
+            pass
+    out = pd.DataFrame(rows)
+    if len(out) and "rs_rating" not in out:
+        out["rs_rating"] = np.nan
+    return out
+
+
+def watch_status(sym):
+    try:
+        df = get_history(sym + mk["suffix"])
+        c = df["Close"]
+        row = {"Close": round(float(c.iloc[-1]), 2), "1D %": round(float(c.iloc[-1] / c.iloc[-2] - 1) * 100, 2),
+               "3M %": round(float(c.iloc[-1] / c.iloc[-64] - 1) * 100, 1) if len(c) > 64 else None,
+               "Above 50-DMA": bool(c.iloc[-1] > c.rolling(50).mean().iloc[-1])}
+        if len(df) >= 70:
+            sc = E.playbook_scan(df, mk["div"])
+            row["Playbook status"] = E.playbook_verdict(sc, mk["min_to"], False, "None", risk_cap)[0]
+            row["Pivot"] = round(sc["pivot"], 2)
+        return row
+    except Exception as e:
+        return {"Playbook status": f"No data ({type(e).__name__})"}
+
+
+def quick_row(sym):
+    st_ = watch_status(sym)
+    try:
+        ev = fund_eval(sym)
+        canslim = ev["result"]
+    except Exception:
+        canslim = "n/a"
+    return {"Symbol": sym, **st_, "CANSLIM (Yahoo)": canslim}
+
+
+def send_to_playbook(syms):
+    st.session_state.update({f"pbs_{market}": ", ".join(syms), "page": "Playbook"})
+
+
+def show_results(df, key):
+    st.dataframe(df, width="stretch", hide_index=True)
+    syms = df["symbol"].tolist()
+    c1, c2 = st.columns([3, 1])
+    pick = c1.multiselect("Add to watchlist", syms, key=f"wl_pick_{key}")
+    if c2.button("Add", key=f"wl_add_{key}", disabled=not pick):
+        n = sum(ST.add_watch(db, market, s) for s in pick)
+        db_save()
+        st.toast(f"Added {n} to the watchlist")
+    st.button("Analyze these in the Playbook", key=f"pb_{key}", on_click=send_to_playbook, args=(syms[:20],))
+
+
+def render_index_cards(mkname, sums):
+    cols = st.columns(len(sums))
+    for col, x in zip(cols, sums):
+        reg = x["reg"]
+        with col:
+            st.markdown(f"#### {STATUS_ICON.get(reg['label'], '🔴')} {x['name']}")
+            st.metric("Close", f"{x['close']:,.0f}", f"{x['d1']:+.2f}% today")
+            st.plotly_chart(sparkline(x["idx"], STATUS_COLOR.get(reg["label"], "#dc2626")),
+                            width="stretch", key=f"spark_{mkname}_{x['ticker']}")
+            st.caption(f"**{reg['label']}**")
+            st.caption(f"50 SMA {reg['sma50']:,.0f} ({'above' if reg['above50'] else 'below'}"
+                       f"{', rising' if reg.get('rising50') else ', not rising'}) | "
+                       f"200 SMA {reg['sma200']:,.0f} ({'above' if reg['above200'] else 'below'})")
+            dd = reg["dist_count"]
+            st.caption(f"Distribution days (25): {dd if dd is not None else 'n/a'}")
+            st.caption(f"Follow-through: {x['ftd']}")
+    tbl = pd.DataFrame([{
+        "Index": x["name"], "Status": f"{STATUS_ICON.get(x['reg']['label'], '🔴')} {x['reg']['label']}",
+        "Close": round(x["close"], 1), "1D %": round(x["d1"], 2), "1M %": round(x["m1"], 1),
+        "3M %": round(x["m3"], 1), "Off 52-wk high %": round(x["off_high"], 1),
+        "vs 50 SMA": "Above" if x["reg"]["above50"] else "Below",
+        "vs 200 SMA": "Above" if x["reg"]["above200"] else "Below",
+        "Dist. days (25)": x["reg"]["dist_count"] if x["reg"]["dist_count"] is not None else "n/a",
+        "Risk cap %": x["reg"]["risk_pct"]} for x in sums])
+    st.dataframe(tbl, width="stretch", hide_index=True)
+
+
+if page == "Global Overview":
+    st.header("Global Market Overview")
+    allsums = {}
+    for mkname, cfg in MARKETS.items():
+        ss = []
+        for nm, tk in cfg["indices"].items():
+            try:
+                ss.append(index_summary(nm, tk))
+            except Exception as e:
+                st.warning(f"Could not load {nm} ({tk}): {e}")
+        allsums[mkname] = ss
+    parts = []
+    for mkname, ss in allsums.items():
+        b = next((x for x in ss if x["ticker"] == MARKETS[mkname]["bench"]), None)
+        if b:
+            parts.append(f"**{mkname.split(' (')[0]}** ({MARKETS[mkname]['bench_name']}): "
+                         f"{STATUS_ICON.get(b['reg']['label'], '🔴')} {b['reg']['label']}, risk cap {b['reg']['risk_pct']}%")
+    st.markdown("  |  ".join(parts))
+    st.caption("Regime rule: " + ("benchmark above a rising 50-DMA with fewer than 4 distribution days."
+                                  if regime_rule == "playbook" else
+                                  "benchmark above its 50 and 200-DMA, 50-DMA rising, fewer than 4 distribution days."))
+    for mkname, ss in allsums.items():
+        if ss:
+            st.subheader("🇮🇳 India (NSE / BSE)" if mkname.startswith("India") else "🇺🇸 United States (NYSE / Nasdaq)")
+            render_index_cards(mkname, ss)
+    st.caption("Distribution days use index volume, or a tracking ETF when Yahoo has none (BSE Sensex uses the Nifty 50 "
+               "ETF as a rough proxy). Open 'Market Direction' for full charts and breadth.")
+    changed = False
+    for mkname, ss in allsums.items():
+        rows = [dict(index=x["name"], status=x["reg"]["label"], close=round(x["close"], 1),
+                     dist_days=x["reg"]["dist_count"]) for x in ss]
+        if rows:
+            changed |= ST.log_regime(db, mkname, rows)
+    if changed:
+        db_save()
 
 elif page == "Market Direction":
     st.header(f"Market Direction: {market}")
@@ -371,14 +530,14 @@ elif page == "Base Patterns":
             plans = []
             for _, r in d.iterrows():
                 entry = max(r["close"], r["pivot"] * 1.001)
-                plans.append(E.size_plan(entry, r["low10"] * 0.995, capital, use_risk, max_stop))
+                plans.append(E.size_plan(entry, r["low10"] * 0.995, total_equity, use_risk, max_stop, pos_value_cap))
             pl = pd.DataFrame(plans, index=d.index).rename(columns={"entry": "entry_px"})
             d = pd.concat([d, pl], axis=1)
             d["status"] = np.where(d["pivot_dist"] > 0, "Above pivot", "Below pivot")
             cols = ["symbol", "industry", "pattern", "status", "rs_rating", "pivot", "pivot_dist", "base_depth",
                     "rvol", "dry_days", "clv", "entry_px", "stop", "stop_pct", "qty", "t2", "t3"]
             d = d.sort_values(["pivot_dist"], key=lambda s: s.abs())[cols]
-            st.caption(f"Position sizes use risk {use_risk}% of {cur}{capital:,} "
+            st.caption(f"Position sizes risk {use_risk}% of total equity {cur}{total_equity:,}, capped at {pos_cap_pct}% of the sleeve "
                        f"(sidebar risk, capped by market regime), stop = contraction low capped at {max_stop}%. "
                        "Rule-based detection gives false positives. Eyeball every chart in Stock Checkup.")
             st.dataframe(d, width="stretch", hide_index=True)
@@ -410,6 +569,349 @@ elif page == "Industry Groups":
             st.dataframe(m[m["industry"] == pick].sort_values("rs_rating", ascending=False)
                          [["symbol", "close", "rs_rating", "acc_dist", "ret_3m", "off_high", "pattern"]],
                          width="stretch", hide_index=True)
+
+elif page == "News & Buzz":
+    st.header(f"News & Buzz: {market}")
+    st.caption("Scans Google News and Reddit, then picks out which index stocks are being talked about. Use it to "
+               "generate ideas: buzz is often late and crowded, and the sentiment score is a crude word count.")
+    o1, o2, o3 = st.columns(3)
+    days = o1.slider("News window (days)", 1, 7, 3)
+    use_reddit = o2.checkbox("Include Reddit", True)
+    extra = o3.text_input("Extra search (optional)", placeholder="e.g. defence stocks order")
+    if st.button("Scan news and Reddit", type="primary"):
+        with st.spinner("Reading headlines and posts..."):
+            st.session_state[f"buzz_{market}"] = run_buzz(days, use_reddit, extra)
+    buzz = st.session_state.get(f"buzz_{market}")
+    if buzz is None:
+        st.info("Press the button to run a scan. Reddit usually needs free API credentials (REDDIT_CLIENT_ID and "
+                "REDDIT_CLIENT_SECRET in the app's secrets); without them it may be blocked.")
+    else:
+        st.caption(f"Scanned {buzz['n_items']} headlines and posts at {buzz['when']}.")
+        for e_ in buzz["errors"][:6]:
+            st.warning(e_)
+        agg = buzz["agg"]
+        if agg.empty:
+            st.info("No index stocks were recognised in the results.")
+        else:
+            st.dataframe(agg[["symbol", "company", "news", "reddit", "reddit_score", "sentiment", "order_win", "buzz"]]
+                         .head(40), width="stretch", hide_index=True)
+            top = agg["symbol"].head(15).tolist()
+            pick = st.multiselect("Research these stocks", top, default=top[:5])
+            if pick:
+                st.subheader("Quick research")
+                with st.spinner("Pulling prices and fundamentals..."):
+                    qr = pd.DataFrame([quick_row(s) for s in pick])
+                st.dataframe(qr, width="stretch", hide_index=True)
+                for s in pick:
+                    r_ = agg[agg["symbol"] == s].iloc[0]
+                    with st.expander(f"{s}: {r_['news']} news, {r_['reddit']} Reddit, sentiment {r_['sentiment']:+.2f}"):
+                        for it in r_["heads"][:6]:
+                            st.markdown(f"- [{it['title']}]({it['link']}) ({it['source']})")
+                b1, b2, b3 = st.columns(3)
+                if b1.button("Add to watchlist", key="nb_add"):
+                    n = sum(ST.add_watch(db, market, s) for s in pick)
+                    db_save()
+                    st.toast(f"Added {n} to the watchlist")
+                b2.button("Analyze in the Playbook", key="nb_pb", on_click=send_to_playbook, args=(pick,))
+                if b3.button("Save this scan", key="nb_save"):
+                    ST.add_snapshot(db, "news", market, dict(when=buzz["when"], items=buzz["n_items"]),
+                                    json.loads(agg.drop(columns="heads").head(40).to_json(orient="records")))
+                    db_save()
+                    st.toast("Scan saved (see Saved Data)")
+
+elif page == "Research":
+    st.header(f"Research: {market}")
+    confirmed = bench_reg["label"] == "CONFIRMED UPTREND"
+    if confirmed:
+        st.success(f"{mk['bench_name']} is in a CONFIRMED UPTREND (risk cap {risk_cap}%). Breakout strategies are on.")
+    else:
+        st.warning(f"{mk['bench_name']} is **{bench_reg['label']}** (risk cap {risk_cap}%). Breakout strategies are "
+                   "switched off. Use the defensive research below: build watch lists, hold more cash, keep adding to "
+                   "the long-term core.")
+    force = False if confirmed else st.checkbox("Show the uptrend strategies anyway (not recommended)", False)
+    m = get_metrics()
+    if m is not None:
+        with st.expander("Filters", expanded=True):
+            f1, f2, f3 = st.columns(3)
+            pmin = f1.number_input(f"Min price ({cur})", 0.0, 1e7, 0.0)
+            pmax = f1.number_input(f"Max price ({cur})", 0.0, 1e7, 1e7)
+            cmin = f2.number_input(f"Min market cap ({cur} {mk['mcap_unit']})", 0.0, 1e9, 0.0)
+            cmax = f2.number_input(f"Max market cap ({cur} {mk['mcap_unit']})", 0.0, 1e9, 1e9)
+            rs_min = f3.slider("Min RS rating", 1, 99, 60)
+            inds = st.multiselect("Industries (blank = all)", sorted(m["industry"].unique()))
+            g1, g2, g3 = st.columns(3)
+            vol_x = g1.number_input("Min volume vs 1-month average (x)", 1.0, 6.0, 1.5, 0.1)
+            min_to_r = g2.number_input(f"Min traded value ({cur} {unit})", 0.0, 5000.0, mk["min_to"], key=f"rto_{market}")
+            max_fund = g3.slider("Max stocks to fetch fundamentals for", 10, 80, 30)
+        base = m[(m["close"] >= pmin) & (m["close"] <= pmax) & (m["rs_rating"] >= rs_min) & (m["turnover"] >= min_to_r)]
+        if inds:
+            base = base[base["industry"].isin(inds)]
+
+        def mcap_ok(ev):
+            return ev["mcap_u"] is None or (cmin <= ev["mcap_u"] <= cmax)
+        results = {}
+        run = False
+        if confirmed or force:
+            strategies = st.multiselect(
+                "Strategies", ["CANSLIM + volume breakout", "PEAD + high volume",
+                               "Big orders + high volume",
+                               f"Demerger + volume (market cap > {cur}500 {mk['mcap_unit']})"],
+                default=["CANSLIM + volume breakout"])
+            bulk_f = block_f = None
+            dem_text = ""
+            use_news = True
+            if any(s.startswith("Big orders") for s in strategies):
+                with st.expander("Big-order data", expanded=True):
+                    if market.startswith("India"):
+                        st.caption("Download the day's bulk and block deal files from the NSE website (Reports > Bulk and "
+                                   "Block Deals) and upload them. Bulk buys above 0.5% of equity and block buys of "
+                                   "₹25 Cr or more qualify. Delivery % (above 50%) is not checked: verify it on NSE.")
+                        bulk_f = st.file_uploader("Bulk deals file (CSV)", type=["csv", "xlsx"], key="bulk_f")
+                        block_f = st.file_uploader("Block deals file (CSV)", type=["csv", "xlsx"], key="block_f")
+                    use_news = st.checkbox("Also include order-win headlines from the news scan", True)
+            if any(s.startswith("Demerger") for s in strategies):
+                dem_text = st.text_input("Demerged / spun-off symbols to check (comma separated)", "",
+                                         help="There is no free list of demergers, so enter the symbols you know about.")
+            run = st.button("Run research", type="primary", disabled=not strategies)
+            if run:
+                with st.spinner("Running the strategies..."):
+                    for strat in strategies:
+                        rows = []
+                        if strat.startswith("CANSLIM"):
+                            cand = base[(base["trig1"] | base["trig2"]) & base["uptrend"] & (base["off_high"] <= 15)
+                                        & (base["rvol21"] >= vol_x)].sort_values("rs_rating", ascending=False).head(max_fund)
+                            for _, r in cand.iterrows():
+                                ev = fund_eval(r["symbol"])
+                                if ev["result"] == "FAIL" or not mcap_ok(ev):
+                                    continue
+                                rows.append({"symbol": r["symbol"], "industry": r["industry"], "close": r["close"],
+                                             "1D %": r["chg_1d"], "RS": r["rs_rating"], "Vol x 1M": r["rvol21"],
+                                             "CLV": r["clv"], "trigger": "Breakout" if r["trig1"] else "Absorption",
+                                             "off high %": r["off_high"],
+                                             "EPS YoY %": None if ev["eps_pct"] is None else round(ev["eps_pct"]),
+                                             "Sales YoY %": None if ev["sales_pct"] is None else round(ev["sales_pct"]),
+                                             "ROE %": None if ev["roe"] is None else round(ev["roe"], 1),
+                                             "Mcap": None if ev["mcap_u"] is None else round(ev["mcap_u"]),
+                                             "CANSLIM (Yahoo)": ev["result"]})
+                            results["CANSLIM + volume breakout"] = pd.DataFrame(rows)
+                        elif strat.startswith("PEAD"):
+                            cand = base[base["pead_gap"].notna() & base["pead_held"] & (base["rvol21"] >= vol_x)
+                                        & base["above50"]].sort_values("rs_rating", ascending=False).head(max_fund)
+                            for _, r in cand.iterrows():
+                                ev = fund_eval(r["symbol"])
+                                if not mcap_ok(ev):
+                                    continue
+                                rows.append({"symbol": r["symbol"], "industry": r["industry"], "close": r["close"],
+                                             "RS": r["rs_rating"], "gap %": r["pead_gap"], "days since gap": r["pead_days"],
+                                             "Vol x 1M": r["rvol21"],
+                                             "EPS YoY %": None if ev["eps_pct"] is None else round(ev["eps_pct"]),
+                                             "earnings growth >= 25%": "✅" if ev["tests"]["eps"] else ("—" if ev["tests"]["eps"] is None else "❌"),
+                                             "Mcap": None if ev["mcap_u"] is None else round(ev["mcap_u"])})
+                            results["PEAD + high volume"] = pd.DataFrame(rows)
+                        elif strat.startswith("Big orders"):
+                            src = {}
+                            for kind, f_ in (("Bulk", bulk_f), ("Block", block_f)):
+                                if f_ is None:
+                                    continue
+                                try:
+                                    summ = D.summarize(D.read_deals(f_, f_.name))
+                                except Exception as e:
+                                    st.error(f"Could not read the {kind.lower()} deals file ({e})")
+                                    continue
+                                for _, d_ in summ.iterrows():
+                                    sym_ = d_["symbol"]
+                                    if kind == "Block":
+                                        val = d_["value"] / 1e7
+                                        if val >= 25:
+                                            src.setdefault(sym_, []).append(f"Block buy ₹{val:,.0f} Cr")
+                                    else:
+                                        try:
+                                            sh = float(yf.Ticker(sym_ + mk["suffix"]).fast_info["shares"])
+                                            pct = d_["qty"] / sh * 100
+                                        except Exception:
+                                            pct = None
+                                        if pct is not None and pct > 0.5:
+                                            src.setdefault(sym_, []).append(f"Bulk buy {pct:.2f}% of equity")
+                            if use_news:
+                                nb = st.session_state.get(f"buzz_{market}")
+                                if nb is None:
+                                    nb = run_buzz(3, False, "")
+                                    st.session_state[f"buzz_{market}"] = nb
+                                if not nb["agg"].empty:
+                                    for s_ in nb["agg"][nb["agg"]["order_win"]]["symbol"]:
+                                        src.setdefault(s_, []).append("Order-win headline")
+                            mt = metrics_rows(list(src))
+                            if len(mt):
+                                mt = mt[(mt["rvol21"] >= vol_x) & mt["above50"] & (mt["close"] >= pmin) & (mt["close"] <= pmax)]
+                            for _, r in mt.iterrows():
+                                ev = fund_eval(r["symbol"])
+                                if not mcap_ok(ev):
+                                    continue
+                                rows.append({"symbol": r["symbol"], "close": r["close"], "1D %": r["chg_1d"],
+                                             "Vol x 1M": r["rvol21"], "off high %": r["off_high"],
+                                             "order signal": "; ".join(src[r["symbol"]]),
+                                             "Mcap": None if ev["mcap_u"] is None else round(ev["mcap_u"])})
+                            results["Big orders + high volume"] = pd.DataFrame(rows)
+                        else:
+                            for s_ in [x.strip().upper().replace(mk["suffix"], "") for x in dem_text.replace(" ", ",").split(",") if x.strip()]:
+                                try:
+                                    dfd = get_history(s_ + mk["suffix"])
+                                    if len(dfd) < 70:
+                                        rows.append({"symbol": s_, "status": f"Only {len(dfd)} sessions of history"})
+                                        continue
+                                    sc = E.playbook_scan(dfd, mk["div"])
+                                    ev = fund_eval(s_)
+                                    if ev["mcap_u"] is not None and ev["mcap_u"] <= 500:
+                                        continue
+                                    stt, _ = E.playbook_verdict(sc, mk["min_to"], False, "Demerger / spin-off", risk_cap)
+                                    t_ = sc["today"]
+                                    rows.append({"symbol": s_, "sessions listed": len(dfd),
+                                                 "under 1 year": "✅" if len(dfd) < 252 else "❌",
+                                                 "close": round(sc["close"], 2), "Vol x 50D": round(t_["rvol"], 1),
+                                                 "CLV": round(t_["clv"], 2), "volume ok": "✅" if t_["rvol"] >= vol_x else "—",
+                                                 "Mcap": None if ev["mcap_u"] is None else round(ev["mcap_u"]),
+                                                 "status": stt})
+                                except Exception as e:
+                                    rows.append({"symbol": s_, "status": f"No data ({type(e).__name__})"})
+                            results["Demerger + volume"] = pd.DataFrame(rows)
+        else:
+            dopts = st.multiselect("Defensive research", [
+                "Resilient leaders (RS line at a new high)", "Bases forming (watch list only)",
+                "Strongest industry groups", "Core accumulation pullbacks (quality)"],
+                default=["Resilient leaders (RS line at a new high)", "Bases forming (watch list only)"])
+            run = st.button("Run defensive research", type="primary", disabled=not dopts)
+            if run:
+                with st.spinner("Running..."):
+                    b0 = m[(m["close"] >= pmin) & (m["close"] <= pmax)]
+                    if inds:
+                        b0 = b0[b0["industry"].isin(inds)]
+                    cols_ = ["symbol", "industry", "close", "chg_1d", "rs_rating", "off_high", "ret_3m", "turnover", "pattern"]
+                    for o in dopts:
+                        if o.startswith("Resilient"):
+                            d_ = b0[(b0["rs_rating"] >= 85) & b0["above50"] & b0["rs_line_high"] & (b0["off_high"] <= 10)]
+                            results["Resilient leaders"] = d_.sort_values("rs_rating", ascending=False)[cols_].head(40)
+                        elif o.startswith("Bases"):
+                            d_ = b0[(b0["pattern"] != "") & (b0["rs_rating"] >= 80) & b0["above200"]]
+                            results["Bases forming"] = d_.sort_values("rs_rating", ascending=False)[cols_].head(40)
+                        elif o.startswith("Strongest"):
+                            g = (m.groupby("industry").agg(stocks=("symbol", "count"), median_rs=("rs_rating", "median"),
+                                                           median_3m=("ret_3m", "median"),
+                                                           pct_above_50=("above50", "mean")).query("stocks >= 3")
+                                 .sort_values("median_rs", ascending=False).head(12).reset_index())
+                            g["pct_above_50"] = (g["pct_above_50"] * 100).round(0)
+                            results["Strongest industry groups"] = g
+                        else:
+                            d_ = b0[b0["above200"] & (b0["off_high"].between(12, 35)) & (b0["rs_rating"] >= 50)]
+                            rows = []
+                            for _, r in d_.sort_values("rs_rating", ascending=False).head(max_fund).iterrows():
+                                ev = fund_eval(r["symbol"])
+                                if ev["tests"]["roe"] and mcap_ok(ev) and ev["tests"]["profit_qoq"] is not False:
+                                    rows.append({"symbol": r["symbol"], "industry": r["industry"], "close": r["close"],
+                                                 "RS": r["rs_rating"], "off high %": r["off_high"],
+                                                 "ROE %": round(ev["roe"], 1),
+                                                 "Mcap": None if ev["mcap_u"] is None else round(ev["mcap_u"])})
+                            results["Core accumulation pullbacks"] = pd.DataFrame(rows)
+        rkey = f"research::{market}"
+        if run:
+            st.session_state[rkey] = dict(results=results, when=dt.datetime.now().strftime("%d %b %H:%M"),
+                                          regime=bench_reg["label"])
+        saved_r = st.session_state.get(rkey)
+        if saved_r:
+            st.caption(f"Results from {saved_r['when']} (market regime then: {saved_r['regime']}).")
+            for name, df_ in saved_r["results"].items():
+                st.subheader(f"{name} ({len(df_)})")
+                if df_.empty:
+                    st.info("Nothing matched. In quiet markets that is normal: breakouts on volume are rare.")
+                elif "symbol" in df_:
+                    show_results(df_, name.replace(" ", "_"))
+                else:
+                    st.dataframe(df_, width="stretch", hide_index=True)
+            if st.button("Save this research", key="save_research"):
+                recs = []
+                for name, df_ in saved_r["results"].items():
+                    recs += [dict(r, strategy=name) for r in json.loads(df_.to_json(orient="records"))]
+                ST.add_snapshot(db, "research", market, dict(when=saved_r["when"], regime=saved_r["regime"]), recs)
+                db_save()
+                st.toast("Research saved (see Saved Data)")
+            st.caption("Screens produce candidates, not buy signals. Open each one in the Playbook for the entry plan, stop "
+                       "and exit rules, and check fundamentals, deals and news yourself before acting.")
+
+elif page == "Watchlist":
+    st.header(f"Watchlist: {market}")
+    items = [w for w in db["watchlist"] if w["market"] == market]
+    if not items:
+        st.info("Your watchlist is empty. Add stocks from Stock Checkup, News & Buzz or Research.")
+    else:
+        with st.spinner("Updating prices..."):
+            rows = [{"Symbol": w["symbol"], "Added": str(w["added"])[:10], "Note": w.get("note", ""),
+                     "Remove": False, **watch_status(w["symbol"])} for w in items]
+        wdf = pd.DataFrame(rows)
+        ed = st.data_editor(wdf, hide_index=True, key=f"wled_{market}_{len(items)}",
+                            disabled=[c for c in wdf.columns if c not in ("Note", "Remove")])
+        c1, c2 = st.columns(2)
+        if c1.button("Save notes / remove ticked"):
+            notes = dict(zip(ed["Symbol"], ed["Note"]))
+            for w in db["watchlist"]:
+                if w["market"] == market and w["symbol"] in notes:
+                    w["note"] = notes[w["symbol"]] or ""
+            ST.remove_watch(db, market, ed[ed["Remove"]]["Symbol"].tolist())
+            db_save()
+            st.rerun()
+        c2.button("Analyze all in the Playbook", on_click=send_to_playbook, args=([w["symbol"] for w in items][:20],))
+    st.subheader("Recently viewed")
+    rec = [r["symbol"] for r in db["recent"] if r["market"] == market]
+    if rec:
+        st.write(", ".join(rec[:30]))
+        pick = st.multiselect("Add to the watchlist", [s for s in rec if s not in [w["symbol"] for w in items]])
+        if st.button("Add selected", disabled=not pick):
+            for s in pick:
+                ST.add_watch(db, market, s)
+            db_save()
+            st.rerun()
+    else:
+        st.caption("Stocks you look up in Stock Checkup or the Playbook appear here automatically.")
+
+elif page == "Saved Data":
+    st.header("Saved data & backup")
+    st.caption(f"Saved to {ST.PATH} on the machine running the app. On Streamlit Community Cloud that file is wiped when the "
+               "app restarts or is redeployed, so download a backup regularly, or run the app on your own computer.")
+    c1, c2 = st.columns(2)
+    c1.download_button("Download backup (JSON)", ST.export_bytes(db), "market_lab_backup.json")
+    upb = c2.file_uploader("Restore from a backup", type="json", key="restore_file")
+    if upb is not None and st.session_state.get("restored") != (upb.name, upb.size):
+        try:
+            new = ST.import_bytes(upb.read())
+            db.clear()
+            db.update(new)
+            db_save()
+            st.session_state["restored"] = (upb.name, upb.size)
+            st.rerun()
+        except Exception as e:
+            st.error(f"Could not read that backup ({e})")
+    st.write(f"Watchlist: {len(db['watchlist'])} | recently viewed: {len(db['recent'])} | positions: "
+             f"{len(db['positions'])} | research snapshots: {len(db['snapshots'])} | market-direction days logged: "
+             f"{len({e['date'] for e in db['regime_log']})}")
+    t1, t2 = st.tabs(["Research snapshots", "Market direction history"])
+    with t1:
+        snaps = list(reversed(db["snapshots"]))
+        if not snaps:
+            st.info("Nothing saved yet. Use 'Save this research' or 'Save this scan'.")
+        else:
+            labels = [f"{s['when']} | {s['kind']} | {s['market']} ({len(s['records'])} rows)" for s in snaps]
+            i = labels.index(st.selectbox("Snapshot", labels))
+            st.json(snaps[i]["meta"], expanded=False)
+            st.dataframe(pd.DataFrame(snaps[i]["records"]), width="stretch", hide_index=True)
+            if st.button("Delete this snapshot"):
+                db["snapshots"] = [s for s in db["snapshots"] if s is not snaps[i]]
+                db_save()
+                st.rerun()
+    with t2:
+        flat = [dict(date=e["date"], market=e["market"], **r) for e in db["regime_log"] for r in e["rows"]]
+        if not flat:
+            st.info("History builds up each day you open the Global Overview page.")
+        else:
+            h = pd.DataFrame(flat).sort_values("date", ascending=False)
+            st.dataframe(h.head(300), width="stretch", hide_index=True)
 
 elif page == "CANSLIM Screen":
     st.header(f"CANSLIM Screen: {market}")
@@ -471,7 +973,8 @@ elif page == "Playbook":
     st.header(f"Multi-Catalyst Playbook: {market}")
     st.caption("Regime and liquidity gate, trend floor, volume triggers, 3-tranche entries and the 4-layer exit system. "
                "Fundamental catalysts (CANSLIM, PEAD, demerger, bulk/block deals) can't be fetched, so tick them yourself "
-               "in the table. Sizes use your sidebar capital as the active-sleeve capital.")
+               "in the table. Risk is measured on total equity; position size is capped by the sleeve, the position cap and the "
+               "cash still deployable (holdings on the Positions page are deducted).")
     SCREENER_QUERY = """EPS latest quarter > EPS preceding year quarter * 1.25 AND
 Sales latest quarter > Sales preceding year quarter * 1.20 AND
 Net profit > Net profit preceding quarter AND
@@ -528,11 +1031,14 @@ Market Capitalization > 200"""
             syms.append(t)
     o1, o2, o3 = st.columns(3)
     horizon = o1.radio("Trade horizon", ["Swing / PEAD (1-6 months)", "Compounder / demerger (6-18+ months)"])
-    pos_cap = o2.slider("Max position size (% of capital)", 5, 25, 20)
+    cash_left = max(deployable - st.session_state.get(f"pos_out::{market}", 0.0), 0.0)
+    o2.metric("Cash left in the sleeve", f"{cur}{cash_left:,.0f}", help="Deployable cash minus the cost of holdings on the Positions page")
     min_to_pb = o3.number_input(f"Min traded value ({cur} {unit})", 0.0, 5000.0, mk["min_to"], key=f"pbmin_{market}")
     if not syms:
         st.info("Enter at least one symbol.")
         st.stop()
+    if any([ST.add_recent(db, market, x_, move=False) for x_ in syms]):
+        db_save()
     auto_f = st.checkbox("Check CANSLIM fundamentals automatically (Yahoo Finance data)", True, key=f"pbauto_{market}")
     fres = {}
     if auto_f:
@@ -562,8 +1068,8 @@ Market Capitalization > 200"""
         sym = r["Symbol"]
         try:
             df = get_history(sym + mk["suffix"])
-            if len(df) < 130:
-                raise ValueError("needs 130+ sessions of history")
+            if len(df) < 70:
+                raise ValueError("needs 70+ sessions of history")
             scan = E.playbook_scan(df, mk["div"])
         except Exception as e:
             summary.append({"Symbol": sym, "Status": f"No data ({e})"})
@@ -571,12 +1077,15 @@ Market Capitalization > 200"""
         sme = bool(r["SME"])
         cat = r["Catalyst"] or "None"
         status, notes = E.playbook_verdict(scan, min_to_pb, sme, cat, risk_cap)
-        plan = E.playbook_plan(df, scan, capital, use_risk, max_stop, pos_cap, sme, horizon)
+        if scan["new_listing"]:
+            notes.append(f"Only {scan['sessions']} sessions of history: possible spin-off or new listing. "
+                         "Confirm it is a genuine demerger before using that catalyst.")
+        plan = E.playbook_plan(df, scan, total_equity, use_risk, max_stop, sleeve_cap, pos_cap_pct, sme, horizon, cash_left)
         results.append((sym, df, scan, status, notes, plan, r))
         summary.append({"Symbol": sym, "Status": status, "Close": round(scan["close"], 2),
                         "Pivot": round(scan["pivot"], 2), "Vs pivot %": round(scan["ext_pct"], 1),
                         "Avg entry": plan["avg_entry"], "Stop": plan["stop"], "Stop %": plan["stop_pct"],
-                        "Shares": plan["shares"], "Position %": plan["value_pct"], "Catalyst": cat})
+                        "Shares": plan["shares"], "% of sleeve": plan["value_pct_sleeve"], "Limited by": plan["limit"], "Catalyst": cat})
     if summary:
         st.subheader("Summary")
         st.dataframe(pd.DataFrame(summary), width="stretch", hide_index=True)
@@ -648,9 +1157,9 @@ Market Capitalization > 200"""
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("Avg entry", f"{cur}{plan['avg_entry']:,.2f}")
             m2.metric("Hard stop", f"{cur}{plan['stop']:,.2f}", f"-{plan['stop_pct']}%", delta_color="inverse")
-            m3.metric("Position", f"{plan['shares']} sh", f"{plan['value_pct']}% of capital (cap {plan['cap_pct']}%)",
+            m3.metric("Position", f"{plan['shares']} sh", f"{plan['value_pct_sleeve']}% of sleeve; limit: {plan['limit']}",
                       delta_color="off")
-            m4.metric("Risk if stopped", f"{cur}{plan['risk_rs']:,}", f"{use_risk}% max", delta_color="off")
+            m4.metric("Risk if stopped", f"{cur}{plan['risk_rs']:,}", f"{plan['risk_pct_equity']}% of equity (max {use_risk}%)", delta_color="off")
 
             st.markdown("**Exit rules (4 layers)**")
             cl_now = tr["rvol"] >= 3.5 and tr["clv"] <= -0.5
@@ -665,7 +1174,7 @@ Market Capitalization > 200"""
                 ["3. Trend trail",
                  f"Exit on a close below the {plan['trail_primary_name']} ({cur}{plan['trail_primary']:,.2f}) on heavy "
                  f"selling volume (>= {E.HEAVY_SELL}x average). Wider option: {plan['trail_wide_name']} "
-                 f"({cur}{plan['trail_wide']:,.2f})."],
+                 f"({'n/a, needs 100 sessions' if plan['trail_wide'] is None else cur + format(plan['trail_wide'], ',.2f')})."],
                 ["4. Fundamental / climax",
                  "Exit if quarterly profit falls below the previous quarter, or a bulk/block-deal thesis reverses "
                  "(check manually). Climax: RVOL >= 3.5x with CLV <= -0.50. "
@@ -690,8 +1199,147 @@ Market Capitalization > 200"""
                 fig.add_hline(y=y, line_dash="dot", line_color=colr, annotation_text=lab, row=1, col=1)
             st.plotly_chart(fig, width="stretch", key=f"pbchart_{market}_{sym}")
 
+elif page == "Positions":
+    st.header(f"Positions & Allocation: {market}")
+    st.caption("Enter what you hold, one row per stock, with each tranche fill. Everything is checked against the "
+               "playbook: position caps, risk per trade, the cash buffer and the 4-layer exit rules. Streamlit Cloud "
+               "does not keep files, so download your positions CSV and reload it next time.")
+    pcols = ["Symbol", "SME", "Horizon", "Entry date", "T1 shares", "T1 price", "T2 shares", "T2 price",
+             "T3 shares", "T3 price", "Stop", "Pivot"]
+    pkey, vkey, okey = f"pos::{market}", f"posver::{market}", f"pos_out::{market}"
+
+    def empty_pos():
+        d = {"Symbol": pd.Series(dtype=str), "SME": pd.Series(dtype=bool), "Horizon": pd.Series(dtype=str),
+             "Entry date": pd.Series(dtype="datetime64[ns]")}
+        d.update({c: pd.Series(dtype=float) for c in pcols[4:]})
+        return pd.DataFrame(d)
+
+    upp = st.file_uploader("Load saved positions (CSV)", type="csv", key=f"posup_{market}")
+    if upp is not None and st.session_state.get(f"posupid::{market}") != (upp.name, upp.size):
+        d = pd.read_csv(upp)
+        for c in pcols:
+            if c not in d:
+                d[c] = np.nan
+        d["Entry date"] = pd.to_datetime(d["Entry date"], errors="coerce")
+        d["SME"] = d["SME"].fillna(False).astype(bool)
+        st.session_state[pkey] = d[pcols]
+        st.session_state[vkey] = st.session_state.get(vkey, 0) + 1
+        st.session_state[f"posupid::{market}"] = (upp.name, upp.size)
+    base = st.session_state.get(pkey)
+    if base is None:
+        saved_p = [p for p in db["positions"] if p.get("market") == market]
+        if saved_p:
+            base = pd.DataFrame(saved_p).reindex(columns=pcols)
+            base["Entry date"] = pd.to_datetime(base["Entry date"], errors="coerce")
+            base["SME"] = base["SME"].fillna(False).astype(bool)
+        else:
+            base = empty_pos()
+    edp = st.data_editor(
+        base, num_rows="dynamic", hide_index=True, key=f"posed_{market}_{st.session_state.get(vkey, 0)}",
+        column_config={
+            "Horizon": st.column_config.SelectboxColumn(options=["Swing", "Compounder"], default="Swing"),
+            "SME": st.column_config.CheckboxColumn(default=False),
+            "Entry date": st.column_config.DateColumn(help="Date of the first fill"),
+            "Stop": st.column_config.NumberColumn(help="Your stop price. Blank = entry less your max-stop %"),
+            "Pivot": st.column_config.NumberColumn(help="Breakout pivot, used for the failed-breakout rule. Optional")})
+    _cur = json.loads(edp.dropna(subset=["Symbol"]).to_json(orient="records", date_format="iso"))
+    _new = [p for p in db["positions"] if p.get("market") != market] + [dict(r, market=market) for r in _cur]
+    if _new != db["positions"]:
+        db["positions"] = _new
+        db_save()
+    num = lambda v: 0.0 if pd.isna(v) else float(v)
+
+    rows, details, total_cost, total_risk = [], [], 0.0, 0.0
+    for _, r in edp.dropna(subset=["Symbol"]).iterrows():
+        sym = str(r["Symbol"]).strip().upper()
+        sym = sym.replace(mk["suffix"], "") if mk["suffix"] else sym.replace(".", "-")
+        sh = [num(r["T1 shares"]), num(r["T2 shares"]), num(r["T3 shares"])]
+        px = [num(r["T1 price"]), num(r["T2 price"]), num(r["T3 price"])]
+        qty = sum(sh)
+        if not sym or qty <= 0:
+            continue
+        cost = sum(a * b for a, b in zip(sh, px))
+        avg = cost / qty
+        try:
+            df = get_history(sym + mk["suffix"])
+            last = float(df["Close"].iloc[-1])
+        except Exception as e:
+            rows.append({"Symbol": sym, "Shares": qty, "Action": f"No data ({e})"})
+            total_cost += cost
+            continue
+        stop = num(r["Stop"]) or avg * (1 - max_stop / 100)
+        piv = r["Pivot"] if pd.notna(r["Pivot"]) and r["Pivot"] > 0 else None
+        horizon_p = r["Horizon"] if isinstance(r["Horizon"], str) and r["Horizon"] else "Swing"
+        try:
+            ev = F.evaluate(fund_cached(sym + mk["suffix"]), mk["min_mcap"], mk["mcap_div"])
+            earn_down = ev["tests"]["profit_qoq"] is False
+        except Exception:
+            earn_down = None
+        ex = None
+        if pd.notna(r["Entry date"]):
+            ex = E.exit_status(df, avg, r["Entry date"], piv, stop, horizon_p, earn_down)
+        value = qty * last
+        risk_rs = max(avg - stop, 0.0) * qty
+        cap = 5.0 if (pd.notna(r["SME"]) and bool(r["SME"])) else float(pos_cap_pct)
+        pct_sleeve = value / sleeve_cap * 100 if sleeve_cap else 0.0
+        risk_pct = risk_rs / total_equity * 100
+        flags = []
+        if pct_sleeve > cap:
+            flags.append(f"over {cap:g}% cap")
+        if risk_pct > 1.5:
+            flags.append("risk > 1.5% of equity")
+        if stop >= avg:
+            flags.append("stop at/above entry: profit locked")
+        total_cost += cost
+        total_risk += risk_rs
+        rows.append({"Symbol": sym, "Shares": qty, "Avg entry": round(avg, 2), "Last": round(last, 2),
+                     "P&L %": round((last / avg - 1) * 100, 1), f"Value ({cur})": round(value),
+                     "% of sleeve": round(pct_sleeve, 1), "Stop": round(stop, 2),
+                     "Risk % equity": round(risk_pct, 2),
+                     "Action": ex["action"] if ex else "Add an entry date to check the exit rules",
+                     "Flags": ", ".join(flags)})
+        if ex:
+            details.append((sym, ex))
+    st.session_state[okey] = total_cost
+
+    st.subheader("Allocation")
+    left = deployable - total_cost
+    a1, a2, a3, a4, a5 = st.columns(5)
+    a1.metric("Long-term core", f"{cur}{total_equity - sleeve_cap:,.0f}", f"{100 - sleeve_pct}% (playbook 60-70%)", delta_color="off")
+    a2.metric("Active sleeve", f"{cur}{sleeve_cap:,.0f}", f"{sleeve_pct}% (playbook 30-40%)", delta_color="off")
+    a3.metric("Deployable (after buffer)", f"{cur}{deployable:,.0f}", f"{buffer_pct}% held as cash", delta_color="off")
+    a4.metric("Deployed (cost)", f"{cur}{total_cost:,.0f}")
+    a5.metric("Left to deploy", f"{cur}{left:,.0f}")
+    st.progress(min(total_cost / deployable, 1.0) if deployable else 0.0,
+                text=f"{total_cost / deployable * 100:.0f}% of deployable cash used" if deployable else "No deployable cash")
+    if left < 0:
+        st.error(f"Over-deployed by {cur}{-left:,.0f}: you have eaten into the cash buffer.")
+    if not 30 <= sleeve_pct <= 40 or not 25 <= buffer_pct <= 35:
+        st.caption("Your sleeve or buffer sits outside the playbook ranges (sleeve 30-40%, buffer 25-35%).")
+    if rows:
+        st.subheader("Holdings")
+        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+        st.write(f"**Open risk to stops:** {cur}{total_risk:,.0f} = {total_risk / total_equity * 100:.2f}% of total equity "
+                 f"across {len(rows)} positions.")
+        for sym, ex in details:
+            with st.expander(f"{sym}: {ex['action']}"):
+                st.write(f"{ex['pnl']:+.1f}% after {ex['sessions']} sessions; "
+                         f"+20% reached: {'yes' if ex['reached20'] else 'no'}.")
+                for e_ in ex["events"]:
+                    st.caption(e_)
+        out = edp.copy()
+        st.download_button("Download positions CSV", out.to_csv(index=False), f"positions_{market[:2].lower()}.csv")
+    else:
+        st.info("No holdings entered yet. Add a row above (shares and price for each tranche you have filled).")
+
 else:
     st.header(f"Stock Checkup: {market}")
+    rec_m = [r["symbol"] for r in db["recent"] if r["market"] == market][:10]
+    if rec_m:
+        st.caption("Recently viewed")
+        for cc, s_ in zip(st.columns(len(rec_m)), rec_m):
+            cc.button(s_, key=f"chip_{market}_{s_}",
+                      on_click=lambda s_=s_: st.session_state.update({f"sym_{market}": s_}))
     raw_sym = st.text_input("Symbol", mk["default_symbol"], key=f"sym_{market}").strip().upper()
     sym = raw_sym.replace(mk["suffix"], "") if mk["suffix"] else raw_sym.replace(".", "-")
     if sym:
@@ -702,9 +1350,15 @@ else:
             row = E.analyze(sym, df, bench_close, mk["div"])
         except Exception as e:
             st.error(f"No data for {sym}{mk['suffix']} ({e}).")
+        if df is not None and len(df) and ST.add_recent(db, market, sym):
+            db_save()
         if df is not None and len(df) and row is None:
             st.warning("Not enough history (needs 130+ sessions).")
         elif row is not None:
+            if any(w["market"] == market and w["symbol"] == sym for w in db["watchlist"]):
+                st.caption("⭐ On your watchlist")
+            else:
+                st.button("⭐ Add to watchlist", key=f"wl_{market}_{sym}", on_click=_add_wl, args=(sym,))
             m = st.session_state.get(MKEY)
             if m is not None and sym in set(m["symbol"]):
                 mr = m[m["symbol"] == sym].iloc[0]
@@ -720,7 +1374,7 @@ else:
             flags = [f"Trend: {'✅ up' if row['uptrend'] else '❌ not in uptrend'}",
                      f"RS line at high: {'✅' if row['rs_line_high'] else '—'}",
                      f"Liquidity ≥{cur}{mk['min_to']:g} {unit}: {'✅' if row['turnover'] >= mk['min_to'] else '❌ flag'}",
-                     f"Today's CLV: {row['clv']} {'✅' if row['clv'] >= 0.4 else '(<0.4)'}",
+                     f"Today's CLV: {row['clv']} {'✅' if row['clv'] >= 0.45 else '(<0.45)'}",
                      f"RVOL: {row['rvol']}x", f"Dry-up days (15): {row['dry_days']}",
                      f"Patterns: {row['patterns'] or 'none detected'}"]
             st.write("  |  ".join(flags))
@@ -728,12 +1382,12 @@ else:
             st.plotly_chart(candle_chart(df.tail(250), sym, rs_line=rs_line), width="stretch")
 
             st.subheader("Position size")
-            pivot = row["pivot"] if not np.isnan(row["pivot"]) else df["High"].iloc[-31:-1].max()
+            pivot = row["pivot"] if not np.isnan(row["pivot"]) else df["High"].iloc[-21:-1].max()
             entry = max(row["close"], pivot * 1.001) if row["close"] > pivot else pivot * 1.001
-            p = E.size_plan(entry, row["low10"] * 0.995, capital, use_risk, max_stop)
+            p = E.size_plan(entry, row["low10"] * 0.995, total_equity, use_risk, max_stop, pos_value_cap)
             ext = (row["close"] / pivot - 1) * 100
             st.write(f"Pivot {cur}{pivot:,.2f} ({'above' if ext > 0 else 'below'} by {abs(ext):.1f}%).  "
-                     f"Risk used: **{use_risk}%** of {cur}{capital:,} (regime cap {risk_cap}%).")
+                     f"Risk used: **{use_risk}%** of total equity {cur}{total_equity:,} (regime cap {risk_cap}%).")
             if ext > 5:
                 st.warning("Price is more than 5% above the pivot: extended, do not chase.")
             st.table(pd.DataFrame([p]).rename(columns={"stop_pct": "stop %", "risk_rs": f"risk {cur}",
