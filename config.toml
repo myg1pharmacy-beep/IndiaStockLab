@@ -1,0 +1,11 @@
+# Optional: modern look. Safe to delete; the app also styles itself.
+[theme]
+base = "light"
+primaryColor = "#4f46e5"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f4f5fb"
+textColor = "#111827"
+font = "sans serif"
+
+[client]
+toolbarMode = "minimal"

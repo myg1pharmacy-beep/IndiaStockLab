@@ -109,7 +109,13 @@ def market_condition_history(df, vol=None, **params):
         states.append(state)
     st = pd.Series(states, index=df.index)
     info = dict(state=state, dist_count=count(n - 1, ustart) if state in (CONF, PRESS) else None,
-                uptrend_start=df.index[ustart] if state in (CONF, PRESS) else None, last_date=df.index[-1])
+                uptrend_start=df.index[ustart] if state in (CONF, PRESS) else None, last_date=df.index[-1],
+                last_close=float(c[-1]), last_chg=float(chg[-1]), vol_up=bool(v[-1] > v[-2]),
+                low_date=df.index[low_day] if state in (CORR, RA) else None,
+                low_price=float(low_price) if state in (CORR, RA) else None,
+                sessions_since_low=(n - 1 - low_day) if state in (CORR, RA) else None,
+                ra_sessions=p["ra_sessions"], ftd_min=p["ftd_min"], ftd_gain=p["ftd_gain"],
+                pressure_n=p["pressure_n"], correction_n=p["correction_n"])
     return st, periods_table(st), info
 
 

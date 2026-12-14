@@ -19,16 +19,17 @@ h2 {margin-top: .2rem;}
 [data-testid="stDataFrame"] {border-radius: 12px; overflow: hidden; border: 1px solid rgba(127,127,127,.2);}
 [data-testid="stAlert"] {border-radius: 12px;}
 .stButton > button, .stDownloadButton > button {border-radius: 10px; font-weight: 600;}
-.stButton > button[kind="primary"] {background: linear-gradient(135deg, #4f46e5, #7c3aed); border: 0; color: #fff;}
-.stButton > button[kind="primary"]:hover {filter: brightness(1.08);}
+.stButton > button[kind="primary"], button[data-testid="stBaseButton-primary"] {background: linear-gradient(135deg, #4f46e5, #7c3aed); border: 0; color: #fff;}
+.stButton > button[kind="primary"]:hover, button[data-testid="stBaseButton-primary"]:hover {filter: brightness(1.08);}
 [data-testid="stTabs"] button[role="tab"] {font-weight: 600;}
 /* sidebar */
 [data-testid="stSidebar"] {border-right: 1px solid rgba(127,127,127,.2);}
 [data-testid="stSidebar"] .block-container {padding-top: 1rem;}
-[data-testid="stSidebar"] .stButton > button {justify-content: flex-start; text-align: left; border: 0; background: transparent;
+[data-testid="stSidebar"] .stButton > button, [data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"] {justify-content: flex-start; text-align: left; border: 0; background: transparent;
   padding: .32rem .65rem; font-weight: 500; box-shadow: none; width: 100%; min-height: 0;}
-[data-testid="stSidebar"] .stButton > button:hover {background: rgba(79,70,229,.10);}
-[data-testid="stSidebar"] .stButton > button[kind="primary"] {background: rgba(79,70,229,.16); color: #4f46e5; font-weight: 700;}
+[data-testid="stSidebar"] .stButton > button:hover, [data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"]:hover {background: rgba(79,70,229,.10);}
+[data-testid="stSidebar"] .stButton > button[kind="primary"], [data-testid="stSidebar"] button[data-testid="stBaseButton-primary"] {background: rgba(79,70,229,.16); color: #4f46e5; font-weight: 700;}
+[data-testid="stSidebar"] .stButton button p {text-align: left; width: 100%;}
 [data-testid="stSidebar"] .stButton > button:disabled {opacity: .45;}
 .brand {display: flex; gap: .65rem; align-items: center; margin: .2rem 0 .6rem;}
 .brand .logo {font-size: 1.9rem; line-height: 1;}
@@ -69,6 +70,8 @@ TIPS = {
     "Max stop-loss": "A stop-loss is the price at which you sell to limit a loss. This is the widest distance below your buy price you will accept (7-8% is the classic limit).",
     "Stocks to scan": "How many stocks from the list to analyse. Fewer is faster on the first load.",
     "Or upload your own universe": "Optional. A CSV with a 'Symbol' column (and optionally 'Industry') replaces the built-in stock list.",
+    "Index history file": "Upload an index history (Date, Price, Open, High, Low, Vol., Change %) as CSV or tab-separated text, for example from Investing.com.",
+    "Add to the watchlist": "A watchlist is your list of stocks to follow and act on when the market turns.",
     "Index": "An index is a basket of stocks that measures the market. Pick which one to look at.",
     "Data source": "Yahoo Finance is automatic. Uploading an Investing.com file gives exact index volume, which matches MarketSmith best.",
     "Min RS rating": "RS (Relative Strength) rating, 1-99: how a stock's 3-12 month price gain compares with the other stocks scanned. 80+ are the market leaders.",
@@ -330,10 +333,8 @@ def _tip_for(label):
         return None
     if label in TIPS:
         return TIPS[label]
-    for key, tip in TIPS.items():
-        if label.startswith(key):
-            return tip
-    return None
+    best = max((k for k in TIPS if label.startswith(k)), key=len, default=None)
+    return TIPS[best] if best else None
 
 
 def install_tooltips(st):
