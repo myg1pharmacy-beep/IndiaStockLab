@@ -17,6 +17,8 @@ import newsfeed as NF
 import store as ST
 import markethistory as MH
 import ui as UI
+import uuid
+from urllib.parse import urlparse
 
 st.set_page_config(page_title="India Stock Lab", page_icon="📈", layout="wide")
 UI.install_tooltips(st)
@@ -38,6 +40,7 @@ if _pw and not st.session_state.get("authed"):
 if "db" not in st.session_state:
     st.session_state["db"] = ST.load()
 db = st.session_state["db"]
+db.setdefault("links", [])
 
 
 def db_save():
@@ -89,7 +92,7 @@ NAV = [("Guide", ["Start Here"]),
        ("Research (always open)", ["Research Checklist", "News & Buzz", "Research", "RS Leaders", "Industry Groups",
                                    "CANSLIM Screen", "Base Patterns", "Watchlist", "Stock Checkup"]),
        ("Trading (confirmed uptrend only)", ["Playbook", "Positions"]),
-       ("Data & Help", ["Saved Data", "Acronyms & Terms"])]
+       ("Data & Help", ["Favorite Links", "Saved Data", "Acronyms & Terms"])]
 SUBREDDITS = {"India (NSE)": ["IndianStockMarket", "IndiaInvestments", "IndianStreetBets", "DalalStreetTalks"],
               "US (NYSE / Nasdaq)": ["stocks", "investing", "wallstreetbets", "StockMarket"]}
 NIFTY500_URL = "https://niftyindices.com/IndexConstituent/ind_nifty500list.csv"
@@ -1449,6 +1452,116 @@ elif page == "Watchlist":
     else:
         st.caption("Stocks you look up in Stock Checkup or the Playbook appear here automatically.")
 
+elif page == "Favorite Links":
+    hdr("Favorite Links")
+    db.setdefault("links", [])
+    links = db["links"]
+    LINK_CATS = ["News", "Research", "Charts", "Data", "Brokers", "Learning", "Other"]
+    STARTER = [
+        ("Screener.in", "https://www.screener.in", "Run the CANSLIM query, then export the results", "Research"),
+        ("NSE bulk and block deals", "https://www.nseindia.com/report-detail/display-bulk-and-block-deals",
+         "Daily bulk and block deal files for the Big orders strategy", "Data"),
+        ("Groww: stocks in news", "https://groww.in/market-news/stocks", "Stocks in the news today", "News"),
+        ("MarketSmith India: Market Condition History", "https://marketsmithindia.com/mstool/marketconditionhistory.jsp#/",
+         "Compare this app's market direction history", "Research"),
+        ("Moneycontrol: US markets", "https://www.moneycontrol.com/us-markets/", "US indexes and market news", "News"),
+        ("TradingView", "https://www.tradingview.com", "Charts and price alerts", "Charts"),
+        ("Yahoo Finance", "https://finance.yahoo.com", "Quotes and price history (the app's free data source)", "Data")]
+
+    def clean_url(u):
+        u = (u or "").strip()
+        if not u:
+            return None
+        if not u.lower().startswith(("http://", "https://")):
+            u = "https://" + u
+        return u if "." in urlparse(u).netloc else None
+
+    def add_link(name, url, desc, cat):
+        links.append(dict(id=uuid.uuid4().hex[:8], name=name, url=url, description=desc, category=cat,
+                          added=dt.date.today().isoformat()))
+    with st.expander("➕ Add a link", expanded=not links):
+        with st.form("add_link", clear_on_submit=True):
+            f1, f2 = st.columns(2)
+            nm = f1.text_input("Name", placeholder="e.g. Screener.in")
+            url_in = f2.text_input("Link (URL)", placeholder="https://www.screener.in")
+            desc = st.text_input("Description", placeholder="What is it good for? e.g. Run the CANSLIM query and export the results")
+            g1, g2 = st.columns(2)
+            known = sorted({l.get("category", "Other") for l in links} | set(LINK_CATS))
+            cat = g1.selectbox("Category", known, index=known.index("Other"))
+            newcat = g2.text_input("Or a new category (optional)")
+            if st.form_submit_button("Save link", type="primary"):
+                u = clean_url(url_in)
+                if not u:
+                    st.error("Please enter a valid link, for example https://www.screener.in")
+                elif not (nm.strip() or desc.strip()):
+                    st.error("Add a name or a description, so you can recognise the link later.")
+                elif any(l["url"].rstrip("/").lower() == u.rstrip("/").lower() for l in links):
+                    st.warning("That link is already saved.")
+                else:
+                    name = nm.strip() or desc.strip()[:40] or urlparse(u).netloc
+                    add_link(name, u, desc.strip(), newcat.strip() or cat)
+                    db_save()
+                    st.success(f"Saved: {name}")
+    if not links:
+        st.info("No links yet. Add your own above, or start with a few useful ones.")
+        if st.button("Add suggested starter links", type="primary", key="lnk_starter"):
+            for n_, u_, d_, c_ in STARTER:
+                add_link(n_, u_, d_, c_)
+            db_save()
+            st.rerun()
+    else:
+        t_open, t_edit = st.tabs(["Open", "Edit or delete"])
+        with t_open:
+            q1, q2 = st.columns([2, 1])
+            q = q1.text_input("Search your links", key="lnk_q", placeholder="name, description or website")
+            cats_f = q2.multiselect("Category", sorted({l["category"] for l in links}), key="lnk_cat")
+            view = [l for l in links
+                    if (not q or q.lower() in " ".join([l["name"], l["description"], l["url"], l["category"]]).lower())
+                    and (not cats_f or l["category"] in cats_f)]
+            view.sort(key=lambda l: (l["category"].lower(), l["name"].lower()))
+            st.caption(f"{len(view)} of {len(links)} links")
+            for i0 in range(0, len(view), 3):
+                for col, l in zip(st.columns(3), view[i0:i0 + 3]):
+                    with col:
+                        with st.container(border=True):
+                            st.markdown(f"**{l['name']}**")
+                            if l["description"]:
+                                st.caption(l["description"])
+                            st.caption(f"🏷️ {l['category']}  ·  {urlparse(l['url']).netloc}")
+                            st.link_button("Open ↗", l["url"])
+        with t_edit:
+            cat_opts = sorted({l["category"] for l in links} | set(LINK_CATS))
+            ldf = pd.DataFrame([{"ID": l["id"], "Name": l["name"], "Description": l["description"],
+                                 "Category": l["category"], "Link": l["url"], "Delete": False} for l in links])
+            ved = st.data_editor(ldf, hide_index=True, disabled=["ID"], key=f"lnk_ed_{len(links)}_{st.session_state.get('lnk_ver', 0)}",
+                                 column_config={"Category": st.column_config.SelectboxColumn(options=cat_opts),
+                                                "Delete": st.column_config.CheckboxColumn(help="Tick, then press Save changes"),
+                                                "ID": st.column_config.TextColumn(width="small")})
+            e1, e2 = st.columns([1, 3])
+            if e1.button("Save changes", key="lnk_save", type="primary"):
+                byid = {r["ID"]: r for _, r in ved.iterrows()}
+                new, bad = [], 0
+                for l in links:
+                    r = byid.get(l["id"])
+                    if r is None or r["Delete"]:
+                        continue
+                    u = clean_url(r["Link"])
+                    if not u:
+                        bad += 1
+                        new.append(l)
+                        continue
+                    nm_ = str(r["Name"]).strip() if pd.notna(r["Name"]) else ""
+                    new.append(dict(l, name=nm_ or l["name"], url=u,
+                                    description=str(r["Description"]).strip() if pd.notna(r["Description"]) else "",
+                                    category=(str(r["Category"]).strip() if pd.notna(r["Category"]) else "") or "Other"))
+                db["links"] = new
+                db_save()
+                st.session_state["lnk_ver"] = st.session_state.get("lnk_ver", 0) + 1
+                if bad:
+                    st.warning(f"{bad} link(s) had an invalid address and were left unchanged.")
+                st.rerun()
+            e2.download_button("Download my links (CSV)", ldf.drop(columns=["Delete"]).to_csv(index=False), "favorite_links.csv")
+
 elif page == "Saved Data":
     hdr("Saved data & backup")
     st.caption(f"Saved to {ST.PATH} on the machine running the app. On Streamlit Community Cloud that file is wiped when the "
@@ -1466,7 +1579,7 @@ elif page == "Saved Data":
             st.rerun()
         except Exception as e:
             st.error(f"Could not read that backup ({e})")
-    st.write(f"Watchlist: {len(db['watchlist'])} | recently viewed: {len(db['recent'])} | positions: "
+    st.write(f"Watchlist: {len(db['watchlist'])} | favorite links: {len(db['links'])} | recently viewed: {len(db['recent'])} | positions: "
              f"{len(db['positions'])} | research snapshots: {len(db['snapshots'])} | market-direction days logged: "
              f"{len({e['date'] for e in db['regime_log']})}")
     t1, t2 = st.tabs(["Research snapshots", "Market direction history"])

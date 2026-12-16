@@ -194,7 +194,7 @@ PAGE_ICON = {
     "Start Here": "👋", "Global Overview": "🌐", "Market Direction": "📊", "Market Direction History": "🕘",
     "Research Checklist": "🧭", "News & Buzz": "📰", "Research": "🔎", "RS Leaders": "🏆", "Industry Groups": "🏭",
     "CANSLIM Screen": "✅", "Base Patterns": "📐", "Watchlist": "⭐", "Stock Checkup": "🔍", "Playbook": "🎯",
-    "Positions": "💼", "Saved Data": "💾", "Acronyms & Terms": "📖",
+    "Positions": "💼", "Favorite Links": "🔗", "Saved Data": "💾", "Acronyms & Terms": "📖",
 }
 
 PAGE_INTRO = {
@@ -213,6 +213,7 @@ PAGE_INTRO = {
     "Stock Checkup": "Look up any single stock: price chart with moving averages, strength rating, volume and a position-size calculator.",
     "Playbook": "The trading page (unlocked in a confirmed uptrend). Every candidate in one pool, then a full entry plan, stop-loss and exit rules.",
     "Positions": "Track what you own: money deployed, risk, and which exit rule has fired for each holding.",
+    "Favorite Links": "Save the websites you use most, with a name and a note on what each is for, and open them in one click.",
     "Saved Data": "Back up or restore your watchlist, positions, saved research and market history.",
     "Acronyms & Terms": "Plain-English meaning of every acronym and term used in the app. Search by word.",
 }

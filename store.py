@@ -7,7 +7,7 @@ import os
 import tempfile
 
 PATH = os.environ.get("MARKET_LAB_DATA", os.path.join("data", "user_data.json"))
-KEYS = dict(settings={}, watchlist=[], recent=[], positions=[], snapshots=[], regime_log=[])
+KEYS = dict(settings={}, watchlist=[], recent=[], positions=[], snapshots=[], regime_log=[], links=[])
 MAX_RECENT, MAX_SNAPSHOTS, MAX_REGIME = 60, 40, 800
 
 
