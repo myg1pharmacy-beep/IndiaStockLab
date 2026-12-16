@@ -269,6 +269,7 @@ if settings.button("Refresh all data"):
     for k in [k for k in st.session_state if str(k).startswith("metrics::")]:
         st.session_state.pop(k)
     st.rerun()
+st.sidebar.caption("Build 2026-12-16c")
 st.sidebar.caption("Educational tool built on public methods. Not investment advice. "
                    "Free Yahoo data can be stale; verify on your broker chart. "
                    "Run after the close (NSE 3:30pm IST; US 4pm ET) for complete candles.")
@@ -309,11 +310,13 @@ def index_regime(ticker):
     return idx, vol, E.regime(idx, vol, base_risk, regime_rule)
 
 
+data_error = None
+bench_reg = dict(label="DOWNTREND (no data)", above50=False, above200=False, rising50=False, dist_count=None,
+                 dist_dates=None, risk_pct=0.0)
 try:
     _, _, bench_reg = index_regime(mk["bench"])
 except Exception as e:
-    st.error(f"Could not load {mk['bench_name']} data from Yahoo Finance: {e}")
-    st.stop()
+    data_error = str(e) or type(e).__name__
 
 try:
     ms = four_state(mk["bench"])
@@ -323,9 +326,10 @@ if ms:
     mstate, mstate_since = ms["state"], ms["since"].strftime("%d-%b-%Y")
     mstate_src = "four-state market direction rules (Market Direction History page)"
 else:
-    mstate = {"CONFIRMED UPTREND": MH.CONF, "UNDER PRESSURE": MH.PRESS}.get(mstate, MH.CORR)
+    mstate = {"CONFIRMED UPTREND": MH.CONF, "UNDER PRESSURE": MH.PRESS}.get(bench_reg["label"], MH.CORR)
     mstate_since = "n/a"
-    mstate_src = "simple 50/200-DMA check, because no index volume was available for the four-state rules"
+    mstate_src = ("simple 50/200-DMA check, because no index volume was available for the four-state rules"
+                  if not data_error else "fallback: market data could not be loaded, so the app stays in research mode")
 
 
 def cap_for(state):
@@ -398,6 +402,14 @@ if page in TRADING_ONLY and not unlocked:
                 "- **Watchlist**: keep the pivots and levels you want to act on when the market turns\n"
                 "- **Positions**: review stops and exits on anything you already hold")
     st.stop()
+DATA_FREE = {"Start Here", "Favorite Links", "Acronyms & Terms", "Saved Data"}
+if data_error:
+    st.warning(f"Could not load {mk['bench_name']} data from Yahoo Finance ({data_error[:160]}). The app is in research mode "
+               "until data loads. Favorite Links, Acronyms & Terms, Saved Data and Start Here still work.")
+    if page not in DATA_FREE:
+        st.error("This page needs market data. Press Try again, or wait a minute: Yahoo Finance sometimes limits requests.")
+        st.button("Try again", key="retry_data", on_click=lambda: st.cache_data.clear())
+        st.stop()
 
 
 # ------------------------------ PAGES -------------------------------
