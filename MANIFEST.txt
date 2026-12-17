@@ -1,0 +1,14 @@
+India Stock Lab full build (Build 2026-12-16c)
+file, bytes, lines, md5
+app.py, 127551, 3, 98c0170d31
+engine.py, 20777, 0, 9b5a7a6329
+markethistory.py, 7951, 0, 5624a6cf6a
+fundamentals.py, 3576, 0, 167821abdd
+screener.py, 3444, 0, 903e5efd8c
+newsfeed.py, 11388, 0, 9198bda402
+deals.py, 1556, 0, e5f3a17fa5
+store.py, 3300, 0, c7058bbc73
+ui.py, 33943, 0, 2bf534cd46
+requirements.txt, 109, 0, 933310aa6c
+.streamlit/config.toml, 258, 0, 56c8b34e35
+README.md, 2589, 0, 9ea028e8f7
