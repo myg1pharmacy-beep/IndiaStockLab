@@ -87,3 +87,56 @@ def evaluate(f, min_mcap, mcap_div, eps_min=1.25, sales_min=1.20, roe_min=17.0):
                 eps_pct=None if f["eps_yoy"] is None else (f["eps_yoy"] - 1) * 100,
                 sales_pct=None if f["sales_yoy"] is None else (f["sales_yoy"] - 1) * 100,
                 roe=f["roe"], mcap_u=None if f["mcap"] is None else f["mcap"] / mcap_div)
+
+
+INFO_KEYS = ["longName", "shortName", "sector", "industry", "longBusinessSummary", "website", "marketCap", "trailingPE",
+             "forwardPE", "priceToBook", "beta", "dividendYield", "returnOnEquity", "debtToEquity", "profitMargins",
+             "heldPercentInstitutions", "heldPercentInsiders", "sharesOutstanding", "averageVolume",
+             "fiftyTwoWeekHigh", "fiftyTwoWeekLow", "currency"]
+
+
+def _table(stmt):
+    """Latest period first; rows are periods, columns Sales / Net profit / EPS."""
+    if stmt is None or getattr(stmt, "empty", True):
+        return None
+    stmt = stmt.loc[:, sorted(stmt.columns, reverse=True)]
+    rows = {}
+    for lab, names in (("Sales", ["Total Revenue", "Operating Revenue"]),
+                       ("Net profit", ["Net Income", "Net Income Common Stockholders"]),
+                       ("EPS", ["Diluted EPS", "Basic EPS"])):
+        r = _row(stmt, names)
+        if r is not None:
+            rows[lab] = pd.to_numeric(r, errors="coerce")
+    if not rows:
+        return None
+    df = pd.DataFrame(rows)
+    df.index = pd.to_datetime(df.index)
+    return df
+
+
+def add_growth(df, yoy_lag, qoq=False):
+    """Adds year-on-year (and optionally quarter-on-quarter) growth columns; the base must be positive."""
+    out = df.copy()
+    for c in list(df.columns):
+        base = df[c].shift(-yoy_lag)
+        g = (df[c] / base - 1) * 100
+        out[f"{c} YoY %"] = g.where(base > 0)
+        if qoq:
+            b1 = df[c].shift(-1)
+            out[f"{c} QoQ %"] = ((df[c] / b1 - 1) * 100).where(b1 > 0)
+    return out
+
+
+def financial_tables(ticker):
+    t = yf.Ticker(ticker)
+    try:
+        info = t.info or {}
+    except Exception:
+        info = {}
+    out = dict(info={k: info.get(k) for k in INFO_KEYS}, quarterly=None, annual=None)
+    for key, attr in (("quarterly", "quarterly_income_stmt"), ("annual", "income_stmt")):
+        try:
+            out[key] = _table(getattr(t, attr))
+        except Exception:
+            out[key] = None
+    return out

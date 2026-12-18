@@ -17,6 +17,9 @@ import newsfeed as NF
 import store as ST
 import markethistory as MH
 import ui as UI
+import stockview as SV
+import evalchart as EV
+import html as htmllib
 import uuid
 from urllib.parse import urlparse
 
@@ -90,7 +93,7 @@ TRADING_ONLY = {"Playbook"}
 NAV = [("Guide", ["Start Here"]),
        ("Market Direction", ["Global Overview", "Market Direction", "Market Direction History"]),
        ("Research (always open)", ["Research Checklist", "News & Buzz", "Research", "RS Leaders", "Industry Groups",
-                                   "CANSLIM Screen", "Base Patterns", "Watchlist", "Stock Checkup"]),
+                                   "CANSLIM Screen", "Base Patterns", "Watchlist", "Stock Evaluation"]),
        ("Trading (confirmed uptrend only)", ["Playbook", "Positions"]),
        ("Data & Help", ["Favorite Links", "Saved Data", "Acronyms & Terms"])]
 SUBREDDITS = {"India (NSE)": ["IndianStockMarket", "IndiaInvestments", "IndianStreetBets", "DalalStreetTalks"],
@@ -152,6 +155,16 @@ def cached_feed(url, name, days):
 @st.cache_data(ttl=900, show_spinner=False)
 def cached_groww():
     return NF.groww_news()
+
+
+@st.cache_data(ttl=12 * 3600, show_spinner=False)
+def fin_cached(ticker):
+    return F.financial_tables(ticker)
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def news_cached(query, region, days):
+    return NF.google_news(query, region, days)
 
 
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
@@ -269,7 +282,7 @@ if settings.button("Refresh all data"):
     for k in [k for k in st.session_state if str(k).startswith("metrics::")]:
         st.session_state.pop(k)
     st.rerun()
-st.sidebar.caption("Build 2026-12-16c")
+st.sidebar.caption("Build 2026-12-18a")
 st.sidebar.caption("Educational tool built on public methods. Not investment advice. "
                    "Free Yahoo data can be stale; verify on your broker chart. "
                    "Run after the close (NSE 3:30pm IST; US 4pm ET) for complete candles.")
@@ -976,7 +989,7 @@ elif page == "Research Checklist":
     st.subheader("Watch-list levels")
     wl_ = [w for w in db["watchlist"] if w["market"] == market]
     if not wl_:
-        st.info("Your Watchlist is empty. Add strong stocks from News & Buzz, Research, RS Leaders or Stock Checkup, "
+        st.info("Your Watchlist is empty. Add strong stocks from News & Buzz, Research, RS Leaders or Stock Evaluation, "
                 "then their buy points (pivots) appear here.")
         w1, w2 = st.columns(2)
         w1.button("Go to News & Buzz", on_click=go_page, args=("News & Buzz",))
@@ -1128,7 +1141,7 @@ elif page == "Base Patterns":
             d = d.sort_values(["pivot_dist"], key=lambda s: s.abs())[cols]
             st.caption(f"Position sizes risk {use_risk}% of total equity {cur}{total_equity:,}, capped at {pos_cap_pct}% of the sleeve "
                        f"(sidebar risk, capped by market regime), stop = contraction low capped at {max_stop}%. "
-                       "Rule-based detection gives false positives. Eyeball every chart in Stock Checkup.")
+                       "Rule-based detection gives false positives. Eyeball every chart in Stock Evaluation.")
             show_df(d, width="stretch", hide_index=True)
             st.download_button("Download CSV", d.to_csv(index=False), "patterns.csv")
 
@@ -1433,7 +1446,7 @@ elif page == "Watchlist":
     hdr(f"Watchlist: {market}")
     items = [w for w in db["watchlist"] if w["market"] == market]
     if not items:
-        st.info("Your watchlist is empty. Add stocks from Stock Checkup, News & Buzz or Research.")
+        st.info("Your watchlist is empty. Add stocks from Stock Evaluation, News & Buzz or Research.")
     else:
         with st.spinner("Updating prices..."):
             rows = [{"Symbol": w["symbol"], "Added": str(w["added"])[:10], "Note": w.get("note", ""),
@@ -1462,7 +1475,7 @@ elif page == "Watchlist":
             db_save()
             st.rerun()
     else:
-        st.caption("Stocks you look up in Stock Checkup or the Playbook appear here automatically.")
+        st.caption("Stocks you look up in Stock Evaluation or the Playbook appear here automatically.")
 
 elif page == "Favorite Links":
     hdr("Favorite Links")
@@ -1798,7 +1811,9 @@ Market Capitalization > 200"""
                     st.warning(f"Could not load the chart for {chosen} ({e})")
                 for line_ in r_["Evidence"].split(" || "):
                     st.markdown("- " + line_)
-                b1, b2, b3 = st.columns(3)
+                b1, b2, b3, b4 = st.columns(4)
+                b4.button("Open the full evaluation chart", key=f"pool_eval_{chosen}",
+                          on_click=lambda s_=chosen: st.session_state.update({f"sym_{market}": s_, "page": "Stock Evaluation"}))
                 b1.button("Show the full entry and exit plan below", key=f"pool_plan_{chosen}",
                           on_click=lambda s_=chosen: st.session_state.update({f"pbs_{market}": s_}))
                 b2.button("Add to watchlist", key=f"pool_wl_{chosen}", on_click=_add_wl, args=(chosen,))
@@ -2123,7 +2138,7 @@ elif page == "Positions":
         st.info("No holdings entered yet. Add a row above (shares and price for each tranche you have filled).")
 
 else:
-    hdr(f"Stock Checkup: {market}")
+    hdr(f"Stock Evaluation: {market}")
     rec_m = [r["symbol"] for r in db["recent"] if r["market"] == market][:10]
     if rec_m:
         st.caption("Recently viewed")
@@ -2132,53 +2147,258 @@ else:
                       on_click=lambda s_=s_: st.session_state.update({f"sym_{market}": s_}))
     raw_sym = st.text_input("Symbol", mk["default_symbol"], key=f"sym_{market}").strip().upper()
     sym = raw_sym.replace(mk["suffix"], "") if mk["suffix"] else raw_sym.replace(".", "-")
+    df = bench_s = None
     if sym:
-        df = row = None
         try:
-            df = get_history(sym + mk["suffix"])
-            bench_close = get_history(mk["bench"])["Close"]
-            row = E.analyze(sym, df, bench_close, mk["div"])
+            df = get_history(sym + mk["suffix"], "5y")
+            bench_s = get_history(mk["bench"], "5y")["Close"]
         except Exception as e:
             st.error(f"No data for {sym}{mk['suffix']} ({e}).")
-        if df is not None and len(df) and ST.add_recent(db, market, sym):
+        if df is not None and len(df) < 70:
+            st.warning("Not enough price history for this stock (needs at least 70 sessions).")
+            df = None
+    if df is not None:
+        if ST.add_recent(db, market, sym):
             db_save()
-        if df is not None and len(df) and row is None:
-            st.warning("Not enough history (needs 130+ sessions).")
-        elif row is not None:
-            if any(w["market"] == market and w["symbol"] == sym for w in db["watchlist"]):
-                st.caption("⭐ On your watchlist")
-            else:
-                st.button("⭐ Add to watchlist", key=f"wl_{market}_{sym}", on_click=_add_wl, args=(sym,))
-            m = st.session_state.get(MKEY)
-            if m is not None and sym in set(m["symbol"]):
+        row = None
+        try:
+            row = E.analyze(sym, df, bench_s, mk["div"])
+        except Exception:
+            row = None
+        with st.spinner("Loading company data..."):
+            fin = fin_cached(sym + mk["suffix"])
+            try:
+                ev = fund_eval(sym)
+                fnd = fund_cached(sym + mk["suffix"])
+            except Exception:
+                ev, fnd = None, {}
+        info = fin["info"]
+        name = info.get("longName") or info.get("shortName") or sym
+        m = st.session_state.get(MKEY)
+        rs_r = grp = industry = None
+        if row is not None and m is not None:
+            if sym in set(m["symbol"]):
                 mr = m[m["symbol"] == sym].iloc[0]
-                row["rs_rating"], row["acc_dist"] = int(mr["rs_rating"]), mr["acc_dist"]
+                rs_r, industry = int(mr["rs_rating"]), mr["industry"]
             else:
-                row["rs_rating"], row["acc_dist"] = "load a scan", "load a scan"
-            a, b, c_, d_, e_ = st.columns(5)
-            a.metric("Close", f"{cur}{row['close']:,.2f}", f"{row['chg_1d']}%")
-            b.metric("RS rating", row["rs_rating"])
-            c_.metric("Acc/Dist grade", row["acc_dist"])
-            d_.metric("Off 52-wk high", f"{row['off_high']}%")
-            e_.metric("Traded value (50D avg)", f"{cur}{row['turnover']} {unit}")
-            flags = [f"Trend: {'✅ up' if row['uptrend'] else '❌ not in uptrend'}",
-                     f"RS line at high: {'✅' if row['rs_line_high'] else '—'}",
-                     f"Liquidity ≥{cur}{mk['min_to']:g} {unit}: {'✅' if row['turnover'] >= mk['min_to'] else '❌ flag'}",
-                     f"Today's CLV: {row['clv']} {'✅' if row['clv'] >= 0.45 else '(<0.45)'}",
-                     f"RVOL: {row['rvol']}x", f"Dry-up days (15): {row['dry_days']}",
-                     f"Patterns: {row['patterns'] or 'none detected'}"]
-            st.write("  |  ".join(flags))
-            rs_line = (df["Close"] / bench_close.reindex(df.index).ffill()).dropna().tail(250)
-            st.plotly_chart(candle_chart(df.tail(250), sym, rs_line=rs_line), width="stretch")
+                rs_r = SV.rs_rating_from_scan(m, row["rs_score"])
+            grp = SV.group_rank(m, industry) if industry else None
+        eps_r = SV.eps_rating(ev["eps_pct"], fnd.get("np_qoq")) if ev else None
+        demand = SV.demand_grade(row["ad_ratio"]) if row is not None else None
+        grp_pct = round(100 * (1 - (grp[0] - 1) / grp[1])) if grp else None
+        letter, score = SV.overall_score([eps_r, rs_r, SV.GRADE_SCORE.get(demand), grp_pct])
+        price, prev = float(df["Close"].iloc[-1]), float(df["Close"].iloc[-2])
+        vol, pvol = float(df["Volume"].iloc[-1]), float(df["Volume"].iloc[-2])
 
-            st.subheader("Position size")
-            pivot = row["pivot"] if not np.isnan(row["pivot"]) else df["High"].iloc[-21:-1].max()
-            entry = max(row["close"], pivot * 1.001) if row["close"] > pivot else pivot * 1.001
-            p = E.size_plan(entry, row["low10"] * 0.995, total_equity, use_risk, max_stop, pos_value_cap)
-            ext = (row["close"] / pivot - 1) * 100
-            st.write(f"Pivot {cur}{pivot:,.2f} ({'above' if ext > 0 else 'below'} by {abs(ext):.1f}%).  "
-                     f"Risk used: **{use_risk}%** of total equity {cur}{total_equity:,} (regime cap {risk_cap}%).")
-            if ext > 5:
-                st.warning("Price is more than 5% above the pivot: extended, do not chase.")
-            st.table(pd.DataFrame([p]).rename(columns={"stop_pct": "stop %", "risk_rs": f"risk {cur}",
-                                                        "t2": "target 1:2", "t3": "target 1:3"}))
+        wl_on = any(w["market"] == market and w["symbol"] == sym for w in db["watchlist"])
+        if wl_on:
+            st.caption("⭐ On your watchlist")
+        else:
+            st.button("⭐ Add to watchlist", key=f"wl_{market}_{sym}", on_click=_add_wl, args=(sym,))
+        t_eval, t_sum, t_fin, t_chk, t_rel, t_news = st.tabs(
+            ["Evaluation", "Summary", "Financials", "Checklist & position size", "Related", "News"])
+
+        with t_eval:
+            st.markdown(SV.header_html(htmllib.escape(name), price, price - prev, (price / prev - 1) * 100, vol,
+                                       (vol / pvol - 1) * 100 if pvol else 0.0, cur), unsafe_allow_html=True)
+            if letter:
+                bcol = {"A": "#16a34a", "B": "#4f46e5", "C": "#f59e0b", "D": "#f97316", "E": "#dc2626"}[letter]
+                blurb = htmllib.escape((info.get("longBusinessSummary") or "")[:230])
+                st.markdown(f'<div class="score-row"><div class="score-badge" style="background:{bcol}">{letter}</div>'
+                            f'<div class="score-text"><b>Overall score {letter}</b> ({score}/100): this app\'s own blend of the '
+                            f'four ratings below. {blurb}{"..." if len(info.get("longBusinessSummary") or "") > 230 else ""}</div></div>',
+                            unsafe_allow_html=True)
+            st.markdown(SV.rating_cards_html([
+                dict(label="Earnings strength", word=SV.word_numeric(eps_r), text="n/a" if eps_r is None else str(eps_r), pct=eps_r),
+                dict(label="Price strength (RS rating)", word=SV.word_numeric(rs_r), text="n/a" if rs_r is None else str(rs_r), pct=rs_r),
+                dict(label="Buyer demand", word=SV.word_grade(demand), text=demand or "n/a", pct=SV.GRADE_SCORE.get(demand)),
+                dict(label="Industry group rank", word=SV.word_group(grp), text=f"{grp[0]} of {grp[1]}" if grp else "n/a", pct=grp_pct)]),
+                unsafe_allow_html=True)
+            if m is None:
+                st.info("Price strength and industry group rank compare this stock with the others in your list, so they need a scan.")
+                if st.button("Load ratings (scans the universe)", key="sx_load"):
+                    get_metrics()
+                    st.rerun()
+            c1, c2, c3, c4 = st.columns(4)
+            pal = c1.selectbox("Colours", list(SV.PALETTES), key="sx_pal")
+            kind = c2.radio("Chart", ["Bars", "Candles"], horizontal=True, key="sx_kind")
+            freq = c3.radio("Period", ["Daily", "Weekly"], horizontal=True, key="sx_freq")
+            rng = c4.select_slider("Range", ["3M", "6M", "1Y", "2Y", "5Y"], value="1Y", key="sx_rng")
+            o1, o2, o3 = st.columns(3)
+            logx = o1.checkbox("Log scale: price", False, key="sx_log")
+            logv = o1.checkbox("Log scale: volume", True, key="sx_logv")
+            show_idx = o2.checkbox(f"Overlay {mk['bench_name']}", True, key="sx_idx")
+            show_rs = o2.checkbox("RS line", True, key="sx_rs")
+            plab = o3.checkbox("Label price highs and lows", True, key="sx_plab")
+            vlab = o3.checkbox("Label peak volume", True, key="sx_vlab")
+            o4, o5 = st.columns(2)
+            ema21 = o4.checkbox("21-day EMA", False, key="sx_ema")
+            show_pv = o5.checkbox("Show pivot (buy point)", False, key="sx_pivot")
+            pivot_v = None
+            if show_pv and len(df) >= 70:
+                try:
+                    pivot_v = E.playbook_scan(df, mk["div"])["pivot"]
+                except Exception:
+                    pivot_v = None
+            fig = EV.build_chart(df, bench_s, symbol=sym, weekly=(freq == "Weekly"), chart_type="Candles" if kind == "Candles" else "OHLC bars",
+                                 scheme=SV.PALETTES[pal], log_price=logx, log_volume=logv, show_bench=show_idx,
+                                 bench_name=mk["bench_name"], show_rs=show_rs, rs_rating=rs_r, price_labels=plab,
+                                 vol_labels=vlab, show_ema21=ema21, pivot=pivot_v,
+                                 months={"3M": 3, "6M": 6, "1Y": 12, "2Y": 24, "5Y": 60}[rng])
+            st.plotly_chart(fig, width="stretch", config=EV.CHART_CONFIG, theme=None, key=f"sx_chart_{market}_{sym}_{freq}")
+            st.caption("Drag to pan, scroll to zoom, double-click to reset; the 1M to All buttons above the chart change the window. "
+                       "Red line: 50-day average (10-week in weekly view). Gold line: 200-day average (40-week). Grey line: the index, "
+                       "scaled to start at the stock's price. Blue line near the bottom: the RS line (stock divided by index); rising means "
+                       "the stock is beating the market. Volume is on a log scale by default so quiet days stay visible; bars follow the "
+                       "price colours, the red line under them is the average volume, and the labels mark the biggest volume days "
+                       "(4.13M = 4.13 million shares). The black tags on the right show the last price and last volume. Numbers on the "
+                       "price panel are swing highs and lows.")
+
+        with t_sum:
+            st.subheader("Key facts")
+            hi52, lo52 = float(df["Close"].tail(252).max()), float(df["Close"].tail(252).min())
+            st.progress(min(1.0, max(0.0, (price - lo52) / (hi52 - lo52))) if hi52 > lo52 else 0.0,
+                        text=f"52-week range: {cur}{lo52:,.1f}  to  {cur}{hi52:,.1f}  (price {cur}{price:,.1f})")
+
+            def ret(n):
+                return f"{(price / float(df['Close'].iloc[-1 - n]) - 1) * 100:+.1f}%" if len(df) > n else "n/a"
+            r1, r2, r3, r4, r5, r6 = st.columns(6)
+            for col, lab, n_ in ((r1, "1 day", 1), (r2, "1 week", 5), (r3, "1 month", 21), (r4, "3 months", 63),
+                                 (r5, "6 months", 126), (r6, "1 year", 252)):
+                col.metric(lab, ret(n_))
+
+            def pct_(v_):
+                return "n/a" if v_ is None else f"{v_ * 100:.1f}%"
+
+            def num_(v_, f_=".2f"):
+                return "n/a" if v_ is None else format(v_, f_)
+            mc = info.get("marketCap")
+            facts = [("Sector / industry", f"{info.get('sector') or 'n/a'} / {info.get('industry') or 'n/a'}"),
+                     ("Market cap", "n/a" if mc is None else f"{cur}{mc / mk['mcap_div']:,.0f} {unit}"),
+                     ("Average volume", "n/a" if not info.get("averageVolume") else f"{info['averageVolume']:,.0f}"),
+                     ("Traded value (50-day average)", f"{cur}{row['turnover']} {unit}" if row is not None else "n/a"),
+                     ("P/E (trailing)", num_(info.get("trailingPE"), ".1f")), ("P/B", num_(info.get("priceToBook"), ".1f")),
+                     ("Return on equity", pct_(info.get("returnOnEquity"))), ("Profit margin", pct_(info.get("profitMargins"))),
+                     ("Debt to equity", num_(info.get("debtToEquity"), ".0f")), ("Beta", num_(info.get("beta"))),
+                     ("Dividend yield", "n/a" if info.get("dividendYield") is None else f"{info['dividendYield']:.2f}%"),
+                     ("Held by institutions", pct_(info.get("heldPercentInstitutions"))),
+                     ("Trend", ("above" if price > float(df["Close"].rolling(50).mean().iloc[-1]) else "below") + " the 50-day average"),
+                     ("Off 52-week high", f"{row['off_high']}%" if row is not None else "n/a")]
+            show_df(pd.DataFrame(facts, columns=["Item", "Value"]), width="stretch", hide_index=True)
+            if info.get("longBusinessSummary"):
+                with st.expander("About the company"):
+                    st.write(info["longBusinessSummary"])
+                    if info.get("website"):
+                        st.markdown(f"[{info['website']}]({info['website']})")
+
+        with t_fin:
+            def fin_view(tbl, lag, qoq):
+                g = F.add_growth(tbl, lag, qoq)
+                for c_ in ("Sales", "Net profit"):
+                    if c_ in g:
+                        g[c_] = g[c_] / mk["mcap_div"]
+                order = [c_ for base_ in ("Sales", "Net profit", "EPS") for c_ in
+                         (base_, f"{base_} YoY %", f"{base_} QoQ %") if c_ in g.columns]
+                out = g[order].round(1)
+                out.index = [d_.strftime("%b %Y") for d_ in out.index]
+                return out.rename(columns={"Sales": f"Sales ({cur}{unit})", "Net profit": f"Net profit ({cur}{unit})"}), g
+            for title_, key_, lag_, q_ in (("Quarterly results", "quarterly", 4, True), ("Annual results", "annual", 1, False)):
+                st.subheader(title_)
+                tbl = fin.get(key_)
+                if tbl is None or tbl.empty:
+                    st.info("Yahoo Finance returned no data for this stock. Check Screener.in for full results.")
+                    continue
+                view, graw = fin_view(tbl, lag_, q_)
+                show_df(view, width="stretch")
+                if len(tbl) < lag_ + 1:
+                    st.caption(f"Yahoo returned only {len(tbl)} periods, so year-on-year growth cannot be shown for all rows.")
+                bars = graw.iloc[::-1]
+                figf = go.Figure()
+                for c_, colr_ in (("Sales", "#2563eb"), ("Net profit", "#d946ef")):
+                    if c_ in bars:
+                        figf.add_trace(go.Bar(x=[d_.strftime("%b %Y") for d_ in bars.index], y=bars[c_], name=c_, marker_color=colr_))
+                figf.update_layout(height=300, barmode="group", margin=dict(l=10, r=10, t=10, b=10), legend=dict(orientation="h"))
+                st.plotly_chart(figf, width="stretch", key=f"sx_fin_{key_}_{sym}")
+            st.caption("Yahoo Finance data for Indian companies is often partial and can be restated. Use Screener.in to confirm.")
+
+        with t_chk:
+            st.subheader("CANSLIM checklist")
+            tt = ev["tests"] if ev else {}
+
+            def mk_(ok):
+                return "✅" if ok else ("—" if ok is None else "❌")
+            def pc_(v_):
+                return "n/a" if v_ is None else f"{v_:+.0f}%"
+            ck_rows = [
+                ["C", "Quarterly EPS +25% and sales +20% year on year, profit up on the quarter",
+                 f"{mk_(tt.get('eps'))} EPS {pc_(ev['eps_pct']) if ev else 'n/a'} | {mk_(tt.get('sales'))} sales "
+                 f"{pc_(ev['sales_pct']) if ev else 'n/a'} | {mk_(tt.get('profit_qoq'))} profit up on the quarter"],
+                ["A", "ROE above 17%", f"{mk_(tt.get('roe'))} ROE {'n/a' if not ev or ev['roe'] is None else format(ev['roe'], '.1f') + '%'}"],
+                ["N", "Within 15% of the 52-week high and above the 50-day average",
+                 mk_(row is not None and row["off_high"] <= 15 and row["above50"])],
+                ["S", "Volume dry-up in the base, then a volume surge",
+                 f"{mk_(row is not None and row['dry_days'] >= 2)} dry-up days {row['dry_days'] if row is not None else 'n/a'}; "
+                 f"volume {row['rvol'] if row is not None else 'n/a'}x its 50-day average"],
+                ["L", "Market leader: RS rating of 80 or more", f"{mk_(None if rs_r is None else rs_r >= 80)} RS rating {rs_r if rs_r is not None else 'load a scan'}"],
+                ["I", "Big investors buying: buyer demand B- or better; FII/DII holding rising (check by hand)",
+                 f"{mk_(None if demand is None else demand[0] in 'AB')} buyer demand {demand or 'n/a'}"],
+                ["M", "The market is in an uptrend", f"{mk_(mstate == MH.CONF)} {mstate}"]]
+            show_df(pd.DataFrame(ck_rows, columns=["", "Test", "Status"]), width="stretch", hide_index=True)
+            st.subheader("Playbook check")
+            if row is not None:
+                sc = E.playbook_scan(df, mk["div"])
+                stt, notes = E.playbook_verdict(sc, mk["min_to"], False, "CANSLIM" if ev and ev["result"] == "PASS" else "None", risk_cap)
+                (st.success if stt.startswith("ENTRY") else st.info)(stt)
+                for n_ in notes:
+                    st.write("• " + n_)
+                tr = sc["today"]
+                st.write(f"Today: volume {tr['rvol']:.1f}x its 50-day average, CLV {tr['clv']:.2f}, {sc['ext_pct']:+.1f}% versus the pivot "
+                         f"{cur}{sc['pivot']:,.2f}. Patterns: {row['patterns'] or 'none detected'}.")
+                st.subheader("Position size")
+                pivot = row["pivot"] if not np.isnan(row["pivot"]) else df["High"].iloc[-21:-1].max()
+                entry = max(row["close"], pivot * 1.001) if row["close"] > pivot else pivot * 1.001
+                p = E.size_plan(entry, row["low10"] * 0.995, total_equity, use_risk, max_stop, pos_value_cap)
+                ext = (row["close"] / pivot - 1) * 100
+                st.write(f"Pivot {cur}{pivot:,.2f} ({'above' if ext > 0 else 'below'} by {abs(ext):.1f}%). "
+                         f"Risk used: **{use_risk}%** of total equity {cur}{total_equity:,} (market risk cap: {risk_cap}%).")
+                if not unlocked:
+                    st.warning("Research mode: no new trades, so the position size is 0 until the market is in a confirmed uptrend.")
+                if ext > 5:
+                    st.warning("Price is more than 5% above the pivot: extended, do not chase.")
+                show_df(pd.DataFrame([p]).rename(columns={"stop_pct": "stop %", "risk_rs": f"risk {cur}",
+                                                           "t2": "target 1:2", "t3": "target 1:3"}), width="stretch", hide_index=True)
+            else:
+                st.info("Not enough history (needs 130+ sessions) for the Playbook check.")
+
+        with t_rel:
+            if m is not None and industry:
+                peers = m[m["industry"] == industry].sort_values("rs_rating", ascending=False)
+                st.subheader(f"Other stocks in {industry}")
+                show_df(peers[["symbol", "close", "rs_rating", "acc_dist", "ret_3m", "off_high", "pattern"]], width="stretch",
+                        hide_index=True)
+            elif m is not None:
+                st.info("This stock is outside your scanned list, so its industry peers are not available.")
+            else:
+                st.info("Load a universe scan first (button on the Evaluation tab) to see industry peers.")
+
+        with t_news:
+            st.subheader(f"News: {name}")
+            try:
+                items_ = news_cached(f'"{name}" stock', REGION[market], 7)
+            except Exception as e:
+                items_ = []
+                st.warning(f"Could not load news ({type(e).__name__}).")
+            if not items_ and name != sym:
+                try:
+                    items_ = news_cached(f"{sym} stock", REGION[market], 7)
+                except Exception:
+                    items_ = []
+            if items_:
+                for it in items_[:15]:
+                    s_ = NF.sentiment(it["title"])
+                    st.markdown(f"- {'🟢' if s_ > 0 else '🔴' if s_ < 0 else '⚪'} [{it['title']}]({it['link']}) ({it['source']})")
+                st.caption("Mood dots are a crude word count of each headline, not advice.")
+            else:
+                st.info("No recent headlines found.")
+        st.caption("Ratings are this app's own approximations. MarketSmith also shows Estimates, Surveillance, Deals and guru ratings, "
+                   "which need paid data and are not included.")

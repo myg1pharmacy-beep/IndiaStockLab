@@ -51,6 +51,20 @@ h2 {margin-top: .2rem;}
 .card .num {display: inline-flex; width: 1.7rem; height: 1.7rem; border-radius: 50%; background: #4f46e5; color: #fff;
   align-items: center; justify-content: center; font-weight: 700; margin-bottom: .4rem;}
 .card h4 {margin: .1rem 0 .3rem;}
+.sx-head {display: flex; flex-wrap: wrap; gap: .4rem 1.4rem; align-items: baseline; padding: .6rem 1rem; border-radius: 14px;
+  border: 1px solid rgba(127,127,127,.22); background: rgba(127,127,127,.05); margin-bottom: .6rem;}
+.sx-title {font-size: 1.25rem; font-weight: 600;}
+.sx-vol {opacity: .85;}
+.score-row {display: flex; gap: 1rem; align-items: center; margin: .4rem 0 .8rem;}
+.score-badge {min-width: 3.2rem; height: 3.2rem; border-radius: 10px; display: flex; align-items: center; justify-content: center;
+  color: #fff; font-weight: 800; font-size: 1.9rem;}
+.score-text {font-size: .92rem; opacity: .9;}
+.rate-row {display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: .8rem; margin: .4rem 0 1rem;}
+.rate-card {border: 1px solid rgba(127,127,127,.22); border-radius: 12px; padding: .6rem .9rem; background: rgba(127,127,127,.05);}
+.rate-label {font-size: .78rem; opacity: .75;}
+.rate-val {font-size: 1.15rem; font-weight: 700; margin: .1rem 0 .35rem;}
+.rate-bar {height: 5px; border-radius: 3px; background: rgba(127,127,127,.25); overflow: hidden;}
+.rate-bar > div {height: 100%; border-radius: 3px;}
 .intro {opacity: .78; margin: -.4rem 0 .9rem; font-size: .95rem;}
 </style>
 """
@@ -113,6 +127,22 @@ TIPS = {
     "Stocks to analyze": "Symbols to build a full entry and exit plan for. Clicking 'Show the full entry and exit plan' in the pool fills this in.",
     "Trade horizon": "Swing / PEAD trades last 1-6 months. Compounders and demergers are held 6-18+ months with a wider trailing stop.",
     "Check CANSLIM fundamentals automatically": "Fetches quarterly results from Yahoo Finance to test earnings and sales growth, ROE (Return on Equity) and market cap.",
+    "Colours": "Blue/magenta mimics MarketSmith; green/red is the classic look. Up days use the first colour, down days the second.",
+    "Chart": "Bars show open, high, low and close as a vertical line with side ticks. Candles are the Japanese style.",
+    "Period": "Daily or weekly bars. Weekly uses 10-week and 40-week averages (about 50 and 200 days).",
+    "Range": "How much history to show.",
+    "Log scale: price": "On a log scale equal percentage moves take equal space, which suits long histories.",
+    "Log scale: volume": "On a log scale huge volume spikes no longer squash normal days, so quiet days stay visible. Default on.",
+    "Overlay": "Draws the index on the price panel, rebased to the stock, so you can see whether the stock beats the market.",
+    "RS line": "The RS (Relative Strength) line is the stock divided by the index. Rising means it is outperforming.",
+    "Label price highs and lows": "Prints the price at each swing high and swing low.",
+    "Label peak volume": "Prints the volume on the biggest volume days (4.13M = 4.13 million shares).",
+    "21-day EMA": "A fast moving average (21-day Exponential Moving Average) often used as a trailing stop for swing trades.",
+    "Show pivot": "Draws the pivot (the buy point) from the Playbook rules.",
+    "Log scale": "A log scale spaces prices by percentage change, so equal moves look equal. Useful for long charts.",
+    "Show the": "Overlay the index (rescaled to the stock's starting price) to see whether the stock is beating the market.",
+    "Show the RS line": "The RS (Relative Strength) line is the stock divided by the index. Rising means the stock is outperforming.",
+    "Load ratings": "Scans your stock list once so this stock can be ranked against the others.",
     "Symbol": "The stock's exchange code, for example RELIANCE (India) or AAPL (US).",
     "Add to watchlist": "A watchlist is your list of stocks to follow and act on when the market turns.",
     "Show members of": "Lists the stocks inside the chosen industry group.",
@@ -193,7 +223,7 @@ COLUMN_TIPS = {
 PAGE_ICON = {
     "Start Here": "👋", "Global Overview": "🌐", "Market Direction": "📊", "Market Direction History": "🕘",
     "Research Checklist": "🧭", "News & Buzz": "📰", "Research": "🔎", "RS Leaders": "🏆", "Industry Groups": "🏭",
-    "CANSLIM Screen": "✅", "Base Patterns": "📐", "Watchlist": "⭐", "Stock Checkup": "🔍", "Playbook": "🎯",
+    "CANSLIM Screen": "✅", "Base Patterns": "📐", "Watchlist": "⭐", "Stock Evaluation": "🔍", "Playbook": "🎯",
     "Positions": "💼", "Favorite Links": "🔗", "Saved Data": "💾", "Acronyms & Terms": "📖",
 }
 
@@ -210,7 +240,7 @@ PAGE_INTRO = {
     "CANSLIM Screen": "Tests stocks against the CANSLIM growth checklist: earnings and sales growth, return on equity, strong price trend and rising volume.",
     "Base Patterns": "Finds stocks forming tight price bases that often come before a breakout, with the buy point (pivot) and a suggested position size.",
     "Watchlist": "Your list of stocks to follow, with their latest price and distance from the buy point.",
-    "Stock Checkup": "Look up any single stock: price chart with moving averages, strength rating, volume and a position-size calculator.",
+    "Stock Evaluation": "Look up any single stock: price chart with moving averages and the index, our own strength ratings, company summary, financials, checklist, related stocks and news.",
     "Playbook": "The trading page (unlocked in a confirmed uptrend). Every candidate in one pool, then a full entry plan, stop-loss and exit rules.",
     "Positions": "Track what you own: money deployed, risk, and which exit rule has fired for each holding.",
     "Favorite Links": "Save the websites you use most, with a name and a note on what each is for, and open them in one click.",
@@ -281,6 +311,10 @@ Fundamentals|YoY|Year on Year|Compared with the same period a year ago.
 Fundamentals|CAGR|Compound Annual Growth Rate|Average yearly growth over several years.
 Fundamentals|NP / PAT|Net Profit / Profit After Tax|What the company earns after all costs and tax.
 Fundamentals|Sales|Revenue|Total money the company brings in from customers.
+Technical|Peak volume|Peak volume|The biggest volume days; the chart prints their size (4.13M = 4.13 million shares).
+Technical|Average volume line|Average volume line|The 50-day average of volume. Bars above it show unusual activity.
+Technical|Log scale|Logarithmic scale|An axis where equal percentage changes take equal space.
+Technical|OHLC bars|Open-High-Low-Close bars|A bar showing the day's open (left tick), high, low and close (right tick).
 Methods|CANSLIM|Current earnings, Annual earnings, New highs, Supply and demand, Leader, Institutional sponsorship, Market direction|A seven-part checklist for growth stocks.
 Methods|C|Current quarterly earnings|Latest quarter profit and sales growing fast (EPS +25%, sales +20% year on year here).
 Methods|A|Annual earnings|Steady yearly profit growth and strong ROE.

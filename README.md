@@ -1,7 +1,7 @@
 # India Stock Lab: full build
 
 A Streamlit app for India (NSE/BSE) and US markets: market direction, news and Reddit research,
-catalyst screens (CANSLIM, PEAD, big orders, demergers), a playbook with entry and exit plans,
+catalyst screens (CANSLIM, PEAD, big orders, demergers), a full Stock Evaluation screen (interactive chart with log-scale volume, ratings, financials), a playbook with entry and exit plans,
 positions, watchlist, favorite links, and a plain-English glossary.
 
 ## Files (all must sit in the same folder, at the top level of the repo)
@@ -17,6 +17,8 @@ positions, watchlist, favorite links, and a plain-English glossary.
 | `deals.py` | Reads NSE bulk and block deal files |
 | `store.py` | Saves watchlist, links, positions, research and history to a file |
 | `ui.py` | Styling, tooltips, glossary, page intros |
+| `stockview.py` | Stock Evaluation page helpers: rating cards and the earlier chart helpers |
+| `evalchart.py` | The interactive Stock Evaluation chart: price bars, 50/200-day averages, index overlay, RS line, log-scale volume with peak labels and average-volume line |
 | `requirements.txt` | Python packages |
 | `.streamlit/config.toml` | Optional theme (create it with GitHub: Add file, Create new file, name `.streamlit/config.toml`) |
 
