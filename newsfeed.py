@@ -47,6 +47,17 @@ ORDER_NOUN = re.compile(r"\b(order|orders|contract|contracts|awarded|mandate)\b"
 ORDER_VERB = re.compile(r"\b(bag|bags|bagged|win|wins|won|secure|secures|secured|receive|receives|received|lands|"
                         r"awarded|worth|crore|cr)\b", re.I)
 
+EVENT_RULES = [
+    ("Earnings", re.compile(r"\b(q[1-4]|fy\d{2}|results?|earnings?|pat|ebitda|profit|revenue|guidance|margin)\b", re.I)),
+    ("Big Orders", re.compile(r"\b(crore|cr\b|worth|order\s+book|l1\s+bidder|bag[a-z]*\s+order|orders?)\b", re.I)),
+    ("New Deal", re.compile(r"\b(deal|mou|partnership|agreement|contract|awarded|mandate|jv|joint\s+venture)\b", re.I)),
+    ("Dividends", re.compile(r"\b(dividend|interim\s+div|special\s+div|bonus\s+issue|buyback)\b", re.I)),
+    ("PEAD", re.compile(r"\b(gap\s+up|post-earnings|beats?\s+estimates|surge[sd]?\s+on\s+results)\b", re.I)),
+    ("Demerger", re.compile(r"\b(demerg[a-z]*|spin-?off|spinoff|hive-?off|separate\s+listing)\b", re.I)),
+    ("Mergers", re.compile(r"\b(merg[a-z]*|acquir[a-z]*|acquisition|takeover|amalgamation|stake\s+buy)\b", re.I)),
+    ("Splits", re.compile(r"\b(stock\s+split|split\s+ratio|face\s+value|sub-?division)\b", re.I)),
+]
+
 
 def google_news(query, region="IN", days=3, limit=40):
     hl, gl, ceid = LOCALE[region]
@@ -148,6 +159,27 @@ def is_order_win(text):
     return bool(ORDER_NOUN.search(text) and ORDER_VERB.search(text))
 
 
+def classify_event(text):
+    t = (text or "").strip()
+    for label, pat in EVENT_RULES:
+        if pat.search(t):
+            return label
+    return "Other"
+
+
+def one_line_event_summary(sym, company, heads, sentiment_val=0.0):
+    titles = [h.get("title", "").strip() for h in (heads or []) if h.get("title")]
+    blob = " | ".join(titles[:4])
+    ev = classify_event(blob)
+    lead = titles[0] if titles else "No headline detail"
+    lead = re.sub(r"\s+", " ", lead).strip()
+    if len(lead) > 110:
+        lead = lead[:107].rstrip() + "..."
+    tone = "pos" if sentiment_val > 0.15 else ("neg" if sentiment_val < -0.15 else "neu")
+    label_name = company or sym
+    return f"[{ev}] {label_name} ({sym}) — {lead} ({tone}, {len(titles)} item(s))"
+
+
 def build_names(universe):
     names = {}
     firsts = {}
@@ -203,5 +235,9 @@ def aggregate(items, universe, region="IN"):
     df["sources"] = df["srcs"].apply(len)
     df["buzz"] = df["news"] + df["sources"]
     df["sentiment"] = df["sent"].apply(lambda x: round(float(np.mean(x)), 2))
+    df["event_type"] = df.apply(lambda r: classify_event(" ".join(h.get("title", "") for h in r["heads"])), axis=1)
+    df["event_summary"] = df.apply(
+        lambda r: one_line_event_summary(r["symbol"], r["company"], r["heads"], r["sentiment"]), axis=1
+    )
     return (df.sort_values(["buzz", "sources"], ascending=False)
             .drop(columns=["sent", "srcs"]).reset_index(drop=True))

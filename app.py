@@ -44,6 +44,12 @@ if "db" not in st.session_state:
     st.session_state["db"] = ST.load()
 db = st.session_state["db"]
 db.setdefault("links", [])
+db.setdefault("manual_analysis", [])
+db.setdefault("buy_list", [])
+db.setdefault("sell_list", [])
+
+INDIA_MARKET = "India (NSE)"
+US_MARKET = "US (NYSE / Nasdaq)"
 
 
 def db_save():
@@ -53,6 +59,26 @@ def db_save():
 def _add_wl(sym):
     if ST.add_watch(db, market, sym):
         db_save()
+
+
+def _add_list(list_key, sym, event_summary="", event_type="Other", note=""):
+    sym = (sym or "").strip().upper()
+    if not sym:
+        return False
+    lst = db.setdefault(list_key, [])
+    existing = next((x for x in lst if x.get("symbol") == sym), None)
+    entry = {
+        "symbol": sym,
+        "event_type": event_type or "Other",
+        "event_summary": event_summary or (existing.get("event_summary", "") if existing else ""),
+        "note": note or (existing.get("note", "") if existing else ""),
+        "updated": dt.date.today().isoformat(),
+    }
+    if existing:
+        existing.update(entry)
+        return False
+    lst.append(entry)
+    return True
 
 UA = {"User-Agent": "Mozilla/5.0"}
 MARKET_RULES_NOTE = """
@@ -90,9 +116,9 @@ PUBLISHER_LABEL = {"IN": "Publisher feeds (Economic Times, Moneycontrol, Mint, B
 GROWW_LABEL = "Groww: stocks in news today"
 TRADING_ONLY = {"Playbook"}
 NAV = [("Guide", ["Start Here"]),
-       ("Market Direction", ["Global Overview", "Market Direction", "Market Direction History"]),
+       ("Market Direction (US -> India)", ["Market Direction", "Global Overview", "Market Direction History"]),
        ("Research (always open)", ["Research Checklist", "News & Buzz", "Research", "RS Leaders", "Industry Groups",
-                                   "CANSLIM Screen", "Base Patterns", "Watchlist", "Stock Evaluation"]),
+                                   "CANSLIM Screen", "Base Patterns", "Manual Analysis", "Watchlist", "Stock Evaluation"]),
        ("Trading (confirmed uptrend only)", ["Playbook", "Positions"]),
        ("Data & Help", ["Favorite Links", "Saved Data", "Acronyms & Terms"])]
 NIFTY500_URL = "https://niftyindices.com/IndexConstituent/ind_nifty500list.csv"
@@ -243,9 +269,10 @@ if "page" not in st.session_state:
 st.sidebar.markdown(
     '<div class="brand"><div class="logo">📈</div><div><div class="name">India Stock Lab</div>'
     '<div class="tag">Find strong stocks. Trade only when the market agrees.</div></div></div>', unsafe_allow_html=True)
-market = st.sidebar.radio("Market", list(MARKETS), key="market",
-                          on_change=lambda: st.session_state.update(page="Global Overview"))
+# US is macro-only (Market Direction / Global Overview); research & execution are India (NSE) only.
+market = INDIA_MARKET
 mk = MARKETS[market]
+st.sidebar.caption("Macro: US -> India (NSE)  |  Research & Trading: India (NSE) only")
 cur, unit = mk["cur"], mk["unit"]
 nav_box = st.sidebar.container()
 settings = st.sidebar.expander("⚙️ Settings: money, risk and data", expanded=False)
@@ -324,12 +351,13 @@ data_error = None
 bench_reg = dict(label="DOWNTREND (no data)", above50=False, above200=False, rising50=False, dist_count=None,
                  dist_dates=None, risk_pct=0.0)
 try:
-    _, _, bench_reg = index_regime(mk["bench"])
+    # Always anchor trading regime & risk gate to India (Nifty 50), after reviewing US macro context.
+    _, _, bench_reg = index_regime(MARKETS[INDIA_MARKET]["bench"])
 except Exception as e:
     data_error = str(e) or type(e).__name__
 
 try:
-    ms = four_state(mk["bench"])
+    ms = four_state(MARKETS[INDIA_MARKET]["bench"])
 except Exception:
     ms = None
 if ms:
@@ -409,10 +437,10 @@ if page in TRADING_ONLY and not unlocked:
     st.error(f"{mk['bench_name']} is **{mstate}**, so new trades are switched off. Use this time to research and be ready.")
     st.markdown("- **News & Buzz** and **Research**: find stocks in the news and build the watch list\n"
                 "- **RS Leaders**, **Industry Groups**, **CANSLIM Screen**, **Base Patterns**: spot leaders and bases that are forming\n"
-                "- **Watchlist**: keep the pivots and levels you want to act on when the market turns\n"
+                "- **Manual Analysis** & **Watchlist**: review single-line news events, then route to Watchlist / BUY / SELL\n"
                 "- **Positions**: review stops and exits on anything you already hold")
     st.stop()
-DATA_FREE = {"Start Here", "Favorite Links", "Acronyms & Terms", "Saved Data"}
+DATA_FREE = {"Start Here", "Favorite Links", "Acronyms & Terms", "Saved Data", "Manual Analysis"}
 if data_error:
     st.warning(f"Could not load {mk['bench_name']} data from Yahoo Finance ({data_error[:160]}). The app is in research mode "
                "until data loads. Favorite Links, Acronyms & Terms, Saved Data and Start Here still work.")
@@ -1272,7 +1300,7 @@ elif page == "News & Buzz":
         if agg.empty:
             st.info("No index stocks were recognised in the results.")
         else:
-            show_df(agg[["symbol", "company", "in_index", "news", "sources", "sentiment", "order_win", "buzz"]]
+            show_df(agg[["symbol", "company", "event_type", "event_summary", "in_index", "news", "sources", "sentiment", "order_win", "buzz"]]
                          .head(40), width="stretch", hide_index=True)
             top = agg["symbol"].head(15).tolist()
             pick = st.multiselect("Research these stocks", top, default=top[:5])
@@ -1283,16 +1311,24 @@ elif page == "News & Buzz":
                 show_df(qr, width="stretch", hide_index=True)
                 for s in pick:
                     r_ = agg[agg["symbol"] == s].iloc[0]
+                    st.caption(r_["event_summary"])
                     with st.expander(f"{s}: {r_['news']} headlines, {r_['sources']} sources, sentiment {r_['sentiment']:+.2f}"):
                         for it in r_["heads"][:6]:
                             st.markdown(f"- [{it['title']}]({it['link']}) ({it['source']})")
-                b1, b2, b3 = st.columns(3)
+                b1, b2, b3, b4 = st.columns(4)
                 if b1.button("Add to watchlist", key="nb_add"):
                     n = sum(ST.add_watch(db, market, s) for s in pick)
                     db_save()
                     st.toast(f"Added {n} to the watchlist")
-                b2.button(pbl("Analyze in the Playbook"), key="nb_pb", on_click=send_to_playbook, args=(pick,))
-                if b3.button("Save this scan", key="nb_save"):
+                if b2.button("Add to Analyze Manually", key="nb_manual", type="primary"):
+                    n = 0
+                    for s in pick:
+                        r_ = agg[agg["symbol"] == s].iloc[0]
+                        n += int(_add_list("manual_analysis", s, r_["event_summary"], r_["event_type"]))
+                    db_save()
+                    st.toast(f"Added {n} to Manual Analysis")
+                b3.button(pbl("Analyze in the Playbook"), key="nb_pb", on_click=send_to_playbook, args=(pick,))
+                if b4.button("Save this scan", key="nb_save"):
                     ST.add_snapshot(db, "news", market, dict(when=buzz["when"], items=buzz["n_items"]),
                                     json.loads(agg.drop(columns="heads").head(40).to_json(orient="records")))
                     db_save()
@@ -1425,6 +1461,56 @@ elif page == "Research":
                 st.toast("Research saved (see Saved Data)")
             st.caption("Screens produce candidates, not buy signals. Open each one in the Playbook for the entry plan, stop "
                        "and exit rules, and check fundamentals, deals and news yourself before acting.")
+
+elif page == "Manual Analysis":
+    hdr("Manual Analysis & Decision Routing (India NSE)")
+    st.caption("Flow: 1) Check US Market Direction -> 2) Check India Market Direction -> 3) Scan News & single-line events -> "
+               "4) Manual Analysis -> 5) Route to Watchlist, BUY List, or SELL List.")
+    q_rows = db.get("manual_analysis", [])
+    if not q_rows:
+        st.info("No stocks in Manual Analysis yet. Send candidates from News & Buzz, or add a symbol below.")
+    else:
+        qdf = pd.DataFrame(q_rows)
+        show_df(qdf, width="stretch", hide_index=True)
+        syms_q = [r["symbol"] for r in q_rows]
+        sel_sym = st.selectbox("Select stock to decide", syms_q, key="ma_sel")
+        cur_item = next(r for r in q_rows if r["symbol"] == sel_sym)
+        st.write(f"**Summary:** {cur_item.get('event_summary') or cur_item.get('event_type', 'Other')}")
+        note_in = st.text_input("Manual analysis notes / thesis", value=cur_item.get("note", ""), key="ma_note")
+        c1, c2, c3, c4 = st.columns(4)
+        if c1.button("Move to Watchlist", key="ma_wl"):
+            ST.add_watch(db, INDIA_MARKET, sel_sym)
+            db["manual_analysis"] = [r for r in q_rows if r["symbol"] != sel_sym]
+            db_save()
+            st.rerun()
+        if c2.button("Move to BUY List", key="ma_buy", type="primary"):
+            _add_list("buy_list", sel_sym, cur_item.get("event_summary", ""), cur_item.get("event_type", "Other"), note_in)
+            db["manual_analysis"] = [r for r in q_rows if r["symbol"] != sel_sym]
+            db_save()
+            st.rerun()
+        if c3.button("Move to SELL List", key="ma_sell"):
+            _add_list("sell_list", sel_sym, cur_item.get("event_summary", ""), cur_item.get("event_type", "Other"), note_in)
+            db["manual_analysis"] = [r for r in q_rows if r["symbol"] != sel_sym]
+            db_save()
+            st.rerun()
+        if c4.button("Remove from queue", key="ma_rm"):
+            db["manual_analysis"] = [r for r in q_rows if r["symbol"] != sel_sym]
+            db_save()
+            st.rerun()
+    st.markdown("---")
+    t_buy, t_sell = st.tabs(["BUY List", "SELL List"])
+    with t_buy:
+        bdf = pd.DataFrame(db.get("buy_list", []))
+        if bdf.empty:
+            st.caption("BUY List is empty.")
+        else:
+            show_df(bdf, width="stretch", hide_index=True)
+    with t_sell:
+        sdf = pd.DataFrame(db.get("sell_list", []))
+        if sdf.empty:
+            st.caption("SELL List is empty.")
+        else:
+            show_df(sdf, width="stretch", hide_index=True)
 
 elif page == "Watchlist":
     hdr(f"Watchlist: {market}")
