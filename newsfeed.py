@@ -1,6 +1,5 @@
-"""News and Reddit scanning plus stock-mention detection. No Streamlit imports.
-Google News RSS needs no key. Reddit works with API credentials (recommended); without them
-it tries Reddit's public JSON, which is often blocked from cloud servers."""
+"""News scanning (Google News, publisher feeds, Groww) plus stock-mention detection. No Streamlit imports.
+Google News RSS needs no key."""
 import datetime as dt
 import html
 import re
@@ -139,33 +138,6 @@ def groww_news(limit=60):
     return parse_groww_html(r.text)[:limit]
 
 
-def reddit_posts(subs, creds=None, limit=30):
-    posts, errors, headers = [], [], dict(UA)
-    base, suffix = "https://www.reddit.com", ".json"
-    if creds:
-        try:
-            r = requests.post("https://www.reddit.com/api/v1/access_token", auth=(creds["id"], creds["secret"]),
-                              data={"grant_type": "client_credentials"}, headers=UA, timeout=15)
-            r.raise_for_status()
-            headers["Authorization"] = "bearer " + r.json()["access_token"]
-            base, suffix = "https://oauth.reddit.com", ""
-        except Exception as e:
-            errors.append(f"Reddit login failed ({e}); trying the public endpoint")
-    for sub in subs:
-        try:
-            r = requests.get(f"{base}/r/{sub}/hot{suffix}", params={"limit": limit}, headers=headers, timeout=15)
-            r.raise_for_status()
-            for ch in r.json()["data"]["children"]:
-                d = ch["data"]
-                body = (d.get("selftext") or "")[:400]
-                posts.append(dict(kind="reddit", title=d.get("title", ""), text=f"{d.get('title', '')} {body}",
-                                  link="https://reddit.com" + d.get("permalink", ""), source=f"r/{sub}",
-                                  score=int(d.get("score", 0)), time=""))
-        except Exception as e:
-            errors.append(f"r/{sub}: {e}")
-    return posts, errors
-
-
 def sentiment(text):
     words = re.findall(r"[a-z]+", text.lower())
     p, n = sum(w in POS for w in words), sum(w in NEG for w in words)
@@ -218,12 +190,8 @@ def aggregate(items, universe, region="IN"):
         found = find_mentions(it["text"], names, symbols, region) | set(it.get("symbols") or [])
         for sym in found:
             r = rows.setdefault(sym, dict(symbol=sym, company=company.get(sym) or it.get("company", ""), news=0,
-                                          reddit=0, reddit_score=0, sent=[], order_win=False, heads=[], srcs=set()))
-            if it["kind"] == "news":
-                r["news"] += 1
-            else:
-                r["reddit"] += 1
-                r["reddit_score"] += it["score"]
+                                          sent=[], order_win=False, heads=[], srcs=set()))
+            r["news"] += 1
             r["sent"].append(s_)
             r["order_win"] |= order
             r["heads"].append(it)
@@ -233,7 +201,7 @@ def aggregate(items, universe, region="IN"):
     df = pd.DataFrame(rows.values())
     df["in_index"] = df["symbol"].isin(symbols)
     df["sources"] = df["srcs"].apply(len)
-    df["buzz"] = df["news"] + 2 * df["reddit"] + df["sources"]
+    df["buzz"] = df["news"] + df["sources"]
     df["sentiment"] = df["sent"].apply(lambda x: round(float(np.mean(x)), 2))
-    return (df.sort_values(["buzz", "reddit_score"], ascending=False)
+    return (df.sort_values(["buzz", "sources"], ascending=False)
             .drop(columns=["sent", "srcs"]).reset_index(drop=True))

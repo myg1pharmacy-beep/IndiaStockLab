@@ -214,9 +214,9 @@ COLUMN_TIPS = {
     "Playbook status": "ENTRY SIGNAL = trigger fired; SETUP = near its pivot; WATCH/AVOID = not ready.",
     "Above 50-DMA": "Price is above its 50-day Daily Moving Average.", "Risk cap %": "Highest risk per trade allowed in this market state.",
     "Dist. days (25)": "Distribution days in the last 25 sessions.", "Off 52-wk high %": "% below the 52-week high.",
-    "news": "Number of news items mentioning the stock.", "reddit": "Number of Reddit posts mentioning the stock.",
+    "news": "Number of news items mentioning the stock.",
     "sources": "How many different outlets mention it. More = broader coverage.", "sentiment": "Crude word-count mood of headlines, -1 (negative) to +1 (positive).",
-    "order_win": "A headline says the company won or bagged an order.", "buzz": "Combined attention score: news + 2 x Reddit + number of sources.",
+    "order_win": "A headline says the company won or bagged an order.", "buzz": "Combined attention score: news items + number of different sources.",
     "in_index": "False means the company is outside your scanned index.", "Market Trend": "The four-state market condition on that date.",
 }
 
@@ -233,7 +233,7 @@ PAGE_INTRO = {
     "Market Direction": "The detailed view of one index: its trend, distribution days (heavy selling days) and breadth (how many stocks are rising).",
     "Market Direction History": "Every period the market spent in each of the four conditions, so you can see how long they last and compare with MarketSmith.",
     "Research Checklist": "What to do while the market is not in a confirmed uptrend: a short daily checklist, the rally-attempt tracker and your watch-list levels.",
-    "News & Buzz": "Reads business news and Reddit to find which companies are in the headlines. News is a source of ideas, not buy signals.",
+    "News & Buzz": "Reads business news (Google News, publisher feeds and Groww) to find which companies are in the headlines. News is a source of ideas, not buy signals.",
     "Research": "Filters the whole stock list for the setups that suit the market. In an uptrend: breakouts. Otherwise: defensive ideas to prepare.",
     "RS Leaders": "Stocks ranked by RS (Relative Strength): the ones that have risen more than most others. Leaders tend to lead the next advance.",
     "Industry Groups": "Which industries are strongest right now. Strong stocks usually sit in strong groups.",

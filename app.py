@@ -88,7 +88,6 @@ NEWS_GROUPS = {
 PUBLISHER_LABEL = {"IN": "Publisher feeds (Economic Times, Moneycontrol, Mint, Business Standard, BusinessLine)",
                    "US": "Publisher feeds (CNBC, Yahoo Finance, MarketWatch, Seeking Alpha)"}
 GROWW_LABEL = "Groww: stocks in news today"
-REDDIT_LABEL = "Reddit"
 TRADING_ONLY = {"Playbook"}
 NAV = [("Guide", ["Start Here"]),
        ("Market Direction", ["Global Overview", "Market Direction", "Market Direction History"]),
@@ -96,8 +95,6 @@ NAV = [("Guide", ["Start Here"]),
                                    "CANSLIM Screen", "Base Patterns", "Watchlist", "Stock Evaluation"]),
        ("Trading (confirmed uptrend only)", ["Playbook", "Positions"]),
        ("Data & Help", ["Favorite Links", "Saved Data", "Acronyms & Terms"])]
-SUBREDDITS = {"India (NSE)": ["IndianStockMarket", "IndiaInvestments", "IndianStreetBets", "DalalStreetTalks"],
-              "US (NYSE / Nasdaq)": ["stocks", "investing", "wallstreetbets", "StockMarket"]}
 NIFTY500_URL = "https://niftyindices.com/IndexConstituent/ind_nifty500list.csv"
 SP500_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
 NDX_URL = "https://en.wikipedia.org/wiki/Nasdaq-100"
@@ -282,7 +279,7 @@ if settings.button("Refresh all data"):
     for k in [k for k in st.session_state if str(k).startswith("metrics::")]:
         st.session_state.pop(k)
     st.rerun()
-st.sidebar.caption("Build 2026-12-18a")
+st.sidebar.caption("Build 2026-12-18b")
 st.sidebar.caption("Educational tool built on public methods. Not investment advice. "
                    "Free Yahoo data can be stale; verify on your broker chart. "
                    "Run after the close (NSE 3:30pm IST; US 4pm ET) for complete candles.")
@@ -485,16 +482,9 @@ def sparkline(idx, colour):
 
 
 # ---------------------- shared helpers for research pages ----------------------
-def reddit_creds():
-    try:
-        return dict(id=st.secrets["REDDIT_CLIENT_ID"], secret=st.secrets["REDDIT_CLIENT_SECRET"])
-    except Exception:
-        return None
-
-
 def news_sources():
     reg = REGION[market]
-    return list(NEWS_GROUPS[reg]) + [PUBLISHER_LABEL[reg]] + ([GROWW_LABEL] if reg == "IN" else []) + [REDDIT_LABEL]
+    return list(NEWS_GROUPS[reg]) + [PUBLISHER_LABEL[reg]] + ([GROWW_LABEL] if reg == "IN" else [])
 
 
 def run_buzz(days, chosen, extra="", resolve_other=False):
@@ -532,9 +522,6 @@ def run_buzz(days, chosen, extra="", resolve_other=False):
             add(GROWW_LABEL, groww_items, None if groww_items else "page read, but no items found (its layout may have changed)")
         except Exception as e:
             add(GROWW_LABEL, None, f"{type(e).__name__}: {str(e)[:70]}")
-    if REDDIT_LABEL in chosen:
-        posts, errs = NF.reddit_posts(SUBREDDITS[market], reddit_creds())
-        add(REDDIT_LABEL, posts, "; ".join(errs[:2]) if errs else None)
     try:
         uni = st.session_state.get("uploaded_universe")
         uni = uni if (uni is not None and "Company" in uni) else fetch_universe(universe_name)
@@ -1262,33 +1249,30 @@ elif page == "Market Direction History":
 
 elif page == "News & Buzz":
     hdr(f"News & Buzz: {market}")
-    st.caption("Scans Google News and Reddit, then picks out which index stocks are being talked about. Use it to "
+    st.caption("Scans Google News, business publishers and Groww, then picks out which stocks are in the headlines. Use it to "
                "generate ideas: buzz is often late and crowded, and the sentiment score is a crude word count.")
     o1, o2 = st.columns(2)
     days = o1.slider("News window (days)", 1, 7, 3)
     extra = o2.text_input("Extra search (optional)", placeholder="e.g. defence stocks order")
     srcs = news_sources()
-    chosen = st.multiselect("Sources", srcs, default=[x for x in srcs if x != REDDIT_LABEL] + (
-        [REDDIT_LABEL] if reddit_creds() else []),
-        help="Reddit is off by default until you add API credentials (REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET).")
+    chosen = st.multiselect("Sources", srcs, default=srcs)
     resolve_other = st.checkbox("Look up NSE symbols for companies outside the index (Groww items; slower)", True) \
         if market.startswith("India") else False
     if st.button("Scan news", type="primary", disabled=not chosen):
-        with st.spinner("Reading headlines and posts..."):
+        with st.spinner("Reading headlines..."):
             st.session_state[f"buzz_{market}"] = run_buzz(days, chosen, extra, resolve_other)
     buzz = st.session_state.get(f"buzz_{market}")
     if buzz is None:
-        st.info("Press the button to run a scan. Reddit usually needs free API credentials (REDDIT_CLIENT_ID and "
-                "REDDIT_CLIENT_SECRET in the app's secrets); without them it may be blocked.")
+        st.info("Press the button to run a scan of the latest business headlines.")
     else:
-        st.caption(f"Scanned {buzz['n_items']} headlines and posts at {buzz['when']}.")
+        st.caption(f"Scanned {buzz['n_items']} headlines at {buzz['when']}.")
         with st.expander("Source status", expanded=bool((buzz["status"]["note"] != "ok").any())):
             show_df(buzz["status"], width="stretch", hide_index=True)
         agg = buzz["agg"]
         if agg.empty:
             st.info("No index stocks were recognised in the results.")
         else:
-            show_df(agg[["symbol", "company", "in_index", "news", "sources", "reddit", "reddit_score", "sentiment", "order_win", "buzz"]]
+            show_df(agg[["symbol", "company", "in_index", "news", "sources", "sentiment", "order_win", "buzz"]]
                          .head(40), width="stretch", hide_index=True)
             top = agg["symbol"].head(15).tolist()
             pick = st.multiselect("Research these stocks", top, default=top[:5])
@@ -1299,7 +1283,7 @@ elif page == "News & Buzz":
                 show_df(qr, width="stretch", hide_index=True)
                 for s in pick:
                     r_ = agg[agg["symbol"] == s].iloc[0]
-                    with st.expander(f"{s}: {r_['news']} news, {r_['reddit']} Reddit, sentiment {r_['sentiment']:+.2f}"):
+                    with st.expander(f"{s}: {r_['news']} headlines, {r_['sources']} sources, sentiment {r_['sentiment']:+.2f}"):
                         for it in r_["heads"][:6]:
                             st.markdown(f"- [{it['title']}]({it['link']}) ({it['source']})")
                 b1, b2, b3 = st.columns(3)

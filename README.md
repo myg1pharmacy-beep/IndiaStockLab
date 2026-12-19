@@ -1,6 +1,6 @@
 # India Stock Lab: full build
 
-A Streamlit app for India (NSE/BSE) and US markets: market direction, news and Reddit research,
+A Streamlit app for India (NSE/BSE) and US markets: market direction, news research,
 catalyst screens (CANSLIM, PEAD, big orders, demergers), a full Stock Evaluation screen (interactive chart with log-scale volume, ratings, financials), a playbook with entry and exit plans,
 positions, watchlist, favorite links, and a plain-English glossary.
 
@@ -13,7 +13,7 @@ positions, watchlist, favorite links, and a plain-English glossary.
 | `markethistory.py` | Four-state market direction history (calibrated to MarketSmith India's Nifty dates) |
 | `fundamentals.py` | Quarterly results tests from Yahoo Finance |
 | `screener.py` | Reads a Screener.in export |
-| `newsfeed.py` | Google News, publisher feeds, Groww, Reddit and stock-mention detection |
+| `newsfeed.py` | Google News, publisher feeds, Groww and stock-mention detection |
 | `deals.py` | Reads NSE bulk and block deal files |
 | `store.py` | Saves watchlist, links, positions, research and history to a file |
 | `ui.py` | Styling, tooltips, glossary, page intros |
@@ -36,11 +36,9 @@ streamlit run app.py
 Saved data goes to `data/user_data.json` next to the app. On Streamlit Community Cloud that file is wiped on
 restart, so use Saved Data > Download backup regularly.
 
-## Optional secrets (Streamlit: Manage app > Settings > Secrets)
+## Optional secret (Streamlit: Manage app > Settings > Secrets)
 ```
 APP_PASSWORD = "choose-a-password"       # asks for a password before showing anything
-REDDIT_CLIENT_ID = "..."                 # free Reddit API credentials, so the Reddit source works
-REDDIT_CLIENT_SECRET = "..."
 ```
 
 ## Good to know
